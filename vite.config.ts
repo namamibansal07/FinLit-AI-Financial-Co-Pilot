@@ -4,37 +4,7 @@
 //     nitro (build-only using cloudflare as a default target), VITE_* env injection, @ path alias,
 //     React/TanStack dedupe, error logger plugins, and sandbox detection (port/host/strictPort).
 // You can pass additional config via defineConfig({ vite: { ... }, etc... }) if needed.
-import { defineConfig, type LovableViteTanstackOptions } from "@lovable.dev/vite-tanstack-config";
-
-type NitroCloudflareConfig = NonNullable<
-  Exclude<LovableViteTanstackOptions["nitro"], boolean | undefined>
->["cloudflare"] & {
-  wrangler?: {
-    ratelimits?: Array<{
-      name: string;
-      namespace_id: string;
-      simple: { limit: number; period: 10 | 60 };
-    }>;
-  };
-};
-
-// `@lovable.dev/vite-tanstack-config` forwards `nitro.cloudflare` to Nitro's Vite plugin
-// (`defu` merges `cloudflare.wrangler` into `dist/server/wrangler.json`), though its `.d.ts`
-// only declares `nodeCompat` and `deployConfig`.
-const cloudflareConfig: NitroCloudflareConfig = {
-  wrangler: {
-    ratelimits: [
-      {
-        name: "AI_RATE_LIMITER",
-        namespace_id: "1001",
-        simple: {
-          limit: 15,
-          period: 60,
-        },
-      },
-    ],
-  },
-};
+import { defineConfig } from "@lovable.dev/vite-tanstack-config";
 
 export default defineConfig({
   tanstackStart: {
@@ -43,6 +13,6 @@ export default defineConfig({
     server: { entry: "server" },
   },
   nitro: {
-    cloudflare: cloudflareConfig,
+    preset: "vercel",
   },
 });

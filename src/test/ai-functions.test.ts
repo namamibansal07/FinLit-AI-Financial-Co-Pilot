@@ -892,94 +892,129 @@ describe("AI rate limiting and token safeguards", () => {
     annualReturnRate: 0.1 as const,
   };
 
-  function makeCloudflareRequest(
-    headers: Record<string, string>,
-    limiter?: { limit: (opts: { key: string }) => Promise<{ success: boolean }> },
-  ): Request {
-    const req = new Request("https://finlit.example/_serverFn/askGroq", {
+  function makeServerRequest(headers: Record<string, string> = {}): Request {
+    return new Request("https://finlit.example/_serverFn/askGroq", {
       method: "POST",
       headers,
     });
-    if (limiter) {
-      Object.assign(req, {
-        runtime: {
-          cloudflare: {
-            env: {
-              AI_RATE_LIMITER: limiter,
-            },
-          },
-        },
-      });
-    }
-    return req;
   }
 
-  it("uses Cloudflare AI_RATE_LIMITER binding from request context, keys by cf-connecting-ip, and allows under limit", async () => {
-    const limitMock = vi.fn(async () => ({ success: true }));
+  it("uses Vercel Firewall checkRateLimit with trusted x-real-ip on Vercel and allows under limit", async () => {
+    vi.stubEnv("VERCEL", "1");
+    const checkRateLimitMock = vi.fn(async () => ({ rateLimited: false }));
     const fetchMock = vi
       .fn<typeof fetch>()
-      .mockResolvedValue(makeChatCompletionResponse("Allowed by Cloudflare binding."));
-    const request = makeCloudflareRequest(
-      {
-        "cf-connecting-ip": "203.0.113.42",
-        "x-forwarded-for": "198.51.100.9",
-      },
-      { limit: limitMock },
-    );
-
-    const result = await executeAskGroq(validPayload, {
-      apiKey: "test-key",
-      fetchImpl: fetchMock,
-      request,
+      .mockResolvedValue(makeChatCompletionResponse("Allowed by Vercel Firewall."));
+    const request = makeServerRequest({
+      "x-real-ip": "203.0.113.42",
+      "cf-connecting-ip": "198.51.100.1",
+      "x-forwarded-for": "198.51.100.9",
     });
-
-    expect(result).toEqual({ text: "Allowed by Cloudflare binding.", error: null });
-    expect(limitMock).toHaveBeenCalledTimes(1);
-    expect(limitMock).toHaveBeenCalledWith({ key: "askGroq:cf:203.0.113.42" });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("ignores spoofable forwarding headers when cf-connecting-ip is absent", async () => {
-    const limitMock = vi.fn(async () => ({ success: true }));
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(makeChatCompletionResponse("Local key used."));
-    const request = makeCloudflareRequest(
-      {
-        "x-forwarded-for": "198.51.100.99",
-        "x-real-ip": "198.51.100.100",
-      },
-      { limit: limitMock },
-    );
-
-    await executeAskGroq(validPayload, {
-      apiKey: "test-key",
-      fetchImpl: fetchMock,
-      request,
-    });
-
-    expect(limitMock).toHaveBeenCalledWith({ key: "askGroq:local" });
-  });
-
-  it("rejects Cloudflare rate-limited requests before resolving API key or calling Groq without leaking IPs", async () => {
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const clientIp = "203.0.113.77";
-    const limitMock = vi.fn(async () => ({ success: false }));
-    const fetchMock = vi.fn<typeof fetch>();
-    vi.stubEnv("GROQ_API_KEY", "");
 
     try {
-      const request = makeCloudflareRequest({ "cf-connecting-ip": clientIp }, { limit: limitMock });
       const result = await executeAskGroq(validPayload, {
+        apiKey: "test-key",
         fetchImpl: fetchMock,
         request,
+        vercelCheckRateLimit: checkRateLimitMock,
+        vercelRateLimitId: "ask-groq",
+      });
+
+      expect(result).toEqual({ text: "Allowed by Vercel Firewall.", error: null });
+      expect(checkRateLimitMock).toHaveBeenCalledTimes(1);
+      expect(checkRateLimitMock).toHaveBeenCalledWith("ask-groq", {
+        rateLimitKey: "askGroq:vercel:203.0.113.42",
+        request,
+        timeout: 1_500,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("fails closed on Vercel when trusted IP headers are absent and ignores spoofable cf-connecting-ip / x-forwarded-for", async () => {
+    vi.stubEnv("VERCEL", "1");
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const checkRateLimitMock = vi.fn(async () => ({ rateLimited: false }));
+    const fetchMock = vi.fn<typeof fetch>();
+    const request = makeServerRequest({
+      "cf-connecting-ip": "203.0.113.55",
+      "x-forwarded-for": "198.51.100.99",
+    });
+
+    try {
+      const result = await executeAskGroq(validPayload, {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        request,
+        vercelCheckRateLimit: checkRateLimitMock,
       });
 
       expect(result).toEqual({
         text: null,
         error: "Too many AI requests. Please wait a moment and try again.",
       });
-      expect(limitMock).toHaveBeenCalledWith({ key: `askGroq:cf:${clientIp}` });
+      expect(checkRateLimitMock).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      consoleSpy.mockRestore();
+    }
+  });
+
+  it("ignores spoofable forwarding headers in local non-Vercel dev and uses local key", async () => {
+    vi.stubEnv("VERCEL", "");
+    vi.stubEnv("VERCEL_ENV", "");
+    const limitMock = vi.fn(async () => ({ success: true }));
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(makeChatCompletionResponse("Local key used."));
+    const request = makeServerRequest({
+      "x-forwarded-for": "198.51.100.99",
+      "x-real-ip": "198.51.100.100",
+      "cf-connecting-ip": "203.0.113.10",
+    });
+
+    try {
+      await executeAskGroq(validPayload, {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        request,
+        rateLimiter: { limit: limitMock },
+      });
+
+      expect(limitMock).toHaveBeenCalledWith({ key: "askGroq:local" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("rejects Vercel Firewall rate-limited requests before resolving API key or calling Groq without leaking IPs", async () => {
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("GROQ_API_KEY", "");
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const clientIp = "203.0.113.77";
+    const checkRateLimitMock = vi.fn(async () => ({ rateLimited: true }));
+    const fetchMock = vi.fn<typeof fetch>();
+
+    try {
+      const request = makeServerRequest({ "x-vercel-forwarded-for": clientIp });
+      const result = await executeAskGroq(validPayload, {
+        fetchImpl: fetchMock,
+        request,
+        vercelCheckRateLimit: checkRateLimitMock,
+      });
+
+      expect(result).toEqual({
+        text: null,
+        error: "Too many AI requests. Please wait a moment and try again.",
+      });
+      expect(checkRateLimitMock).toHaveBeenCalledWith("ask-groq", {
+        rateLimitKey: `askGroq:vercel:${clientIp}`,
+        request,
+        timeout: 1_500,
+      });
       expect(fetchMock).not.toHaveBeenCalled();
       expect(JSON.stringify(result)).not.toContain(clientIp);
       expect(JSON.stringify(consoleSpy.mock.calls)).not.toContain(clientIp);
@@ -989,7 +1024,76 @@ describe("AI rate limiting and token safeguards", () => {
     }
   });
 
-  it("activates local fallback when Cloudflare binding is missing and rejects requests over limit", async () => {
+  it("fails closed without calling Groq or in-memory fallback when Vercel Firewall rule is unavailable", async () => {
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("GROQ_API_KEY", "");
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const checkRateLimitMock = vi.fn(async () => ({
+      rateLimited: false,
+      error: "not-found" as const,
+    }));
+    const fetchMock = vi.fn<typeof fetch>();
+    const fallbackLimiter = createInMemoryRateLimiter({ maxRequests: 15, windowMs: 60_000 });
+    const fallbackSpy = vi.spyOn(fallbackLimiter, "limit");
+
+    try {
+      const request = makeServerRequest({ "x-real-ip": "198.51.100.42" });
+      const result = await executeAskGroq(validPayload, {
+        fetchImpl: fetchMock,
+        request,
+        vercelCheckRateLimit: checkRateLimitMock,
+        fallbackRateLimiter: fallbackLimiter,
+      });
+
+      expect(result).toEqual({
+        text: null,
+        error: "AI assistant is temporarily unavailable.",
+      });
+      expect(checkRateLimitMock).toHaveBeenCalledTimes(1);
+      expect(fallbackSpy).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      consoleErrSpy.mockRestore();
+    }
+  });
+
+  it("fails closed without calling Groq or in-memory fallback when Vercel Firewall SDK throws", async () => {
+    vi.stubEnv("VERCEL", "1");
+    vi.stubEnv("GROQ_API_KEY", "");
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const checkRateLimitMock = vi.fn(async () => {
+      throw new Error("Firewall edge timeout");
+    });
+    const fetchMock = vi.fn<typeof fetch>();
+    const fallbackLimiter = createInMemoryRateLimiter({ maxRequests: 15, windowMs: 60_000 });
+    const fallbackSpy = vi.spyOn(fallbackLimiter, "limit");
+
+    try {
+      const request = makeServerRequest({ "x-real-ip": "198.51.100.88" });
+      const result = await executeAskGroq(validPayload, {
+        fetchImpl: fetchMock,
+        request,
+        vercelCheckRateLimit: checkRateLimitMock,
+        fallbackRateLimiter: fallbackLimiter,
+      });
+
+      expect(result).toEqual({
+        text: null,
+        error: "AI assistant is temporarily unavailable.",
+      });
+      expect(checkRateLimitMock).toHaveBeenCalledTimes(1);
+      expect(fallbackSpy).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      consoleErrSpy.mockRestore();
+    }
+  });
+
+  it("enforces local fallback rate limiter outside Vercel and recovers after window expiry", async () => {
+    vi.stubEnv("VERCEL", "");
+    vi.stubEnv("VERCEL_ENV", "");
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchMock = vi
       .fn<typeof fetch>()
@@ -1002,7 +1106,7 @@ describe("AI rate limiting and token safeguards", () => {
     let currentTime = 1_700_000_000_000;
 
     try {
-      const request = makeCloudflareRequest({});
+      const request = makeServerRequest();
 
       for (let i = 0; i < 15; i += 1) {
         const res = await executeAskGroq(validPayload, {
@@ -1042,6 +1146,7 @@ describe("AI rate limiting and token safeguards", () => {
       expect(recovered).toEqual({ text: "Fallback allowed.", error: null });
       expect(fetchMock).toHaveBeenCalledTimes(16);
     } finally {
+      vi.unstubAllEnvs();
       consoleSpy.mockRestore();
     }
   });
@@ -1055,14 +1160,14 @@ describe("AI rate limiting and token safeguards", () => {
 
     let now = 10_000;
     for (let i = 1; i <= 5; i += 1) {
-      expect(limiter.limit(`askGroq:cf:192.0.2.${i}`, now)).toEqual({ success: true });
+      expect(limiter.limit(`askGroq:vercel:192.0.2.${i}`, now)).toEqual({ success: true });
       expect(limiter.size()).toBeLessThanOrEqual(3);
     }
     expect(limiter.size()).toBe(3);
 
     // Advance past windowMs so expired entries are cleaned up on next check
     now += 1_001;
-    expect(limiter.limit("askGroq:cf:192.0.2.99", now)).toEqual({ success: true });
+    expect(limiter.limit("askGroq:vercel:192.0.2.99", now)).toEqual({ success: true });
     expect(limiter.size()).toBe(1);
   });
 

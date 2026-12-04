@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { z } from "zod";
 import { FUNDS, num } from "@/lib/funds";
 import {
@@ -19,7 +20,10 @@ const AI_RATE_LIMIT_MAX_REQUESTS = 15;
 const AI_RATE_LIMIT_WINDOW_MS = 60_000;
 const FALLBACK_RATE_LIMIT_MAX_ENTRIES = 500;
 const MAX_RATE_LIMIT_IP_LENGTH = 64;
+const DEFAULT_VERCEL_FIREWALL_RULE_ID = "ask-groq";
+const VERCEL_FIREWALL_TIMEOUT_MS = 1_500;
 const RATE_LIMIT_ERROR_MESSAGE = "Too many AI requests. Please wait a moment and try again.";
+const AI_UNAVAILABLE_ERROR_MESSAGE = "AI assistant is temporarily unavailable.";
 
 export const MAX_QUESTION_LENGTH = 500;
 type SupportedReturnRate = (typeof DEFAULT_RETURN_RATES)[number];
@@ -282,7 +286,7 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export type CloudflareRateLimitBinding = {
+export type AiRateLimiter = {
   limit: (options: { key: string }) => Promise<{ success: boolean }>;
 };
 
@@ -291,26 +295,22 @@ export type InMemoryRateLimiter = {
   size: () => number;
 };
 
-type CloudflareAugmentedRequest = Request & {
-  runtime?: {
-    cloudflare?: {
-      env?: {
-        AI_RATE_LIMITER?: CloudflareRateLimitBinding;
-      };
-    };
-  };
-};
-
-type CloudflareGlobalEnv = typeof globalThis & {
-  __env__?: {
-    AI_RATE_LIMITER?: CloudflareRateLimitBinding;
-  };
-};
+export type VercelCheckRateLimitFn = (
+  rateLimitId: string,
+  options?: {
+    rateLimitKey?: string;
+    request?: Request;
+    timeout?: number;
+  },
+) => Promise<{
+  rateLimited: boolean;
+  error?: "not-found" | "blocked";
+}>;
 
 /**
- * Best-effort local/isolate-only in-memory rate limiter used when Cloudflare's
- * native `AI_RATE_LIMITER` binding is unavailable (e.g. `vite dev` or non-Worker hosts).
- * Not globally reliable across distributed edge isolates or worker cold starts.
+ * Local/test in-memory rate limiter used only outside Vercel production deployments
+ * (e.g. `vite dev` and Vitest). Production traffic on Vercel requires distributed
+ * enforcement via Vercel Firewall and fails closed if unavailable.
  */
 export function createInMemoryRateLimiter(options?: {
   maxRequests?: number;
@@ -358,7 +358,7 @@ export function createInMemoryRateLimiter(options?: {
   };
 }
 
-const defaultFallbackRateLimiter = createInMemoryRateLimiter();
+const defaultLocalRateLimiter = createInMemoryRateLimiter();
 
 async function tryGetCurrentRequest(): Promise<Request | undefined> {
   try {
@@ -369,32 +369,35 @@ async function tryGetCurrentRequest(): Promise<Request | undefined> {
   }
 }
 
-function resolveCloudflareRateLimiter(
-  request: Request | undefined,
-): CloudflareRateLimitBinding | undefined {
-  const reqBinding = (request as CloudflareAugmentedRequest | undefined)?.runtime?.cloudflare?.env
-    ?.AI_RATE_LIMITER;
-  if (reqBinding && typeof reqBinding.limit === "function") {
-    return reqBinding;
-  }
+function isVercelRuntime(): boolean {
+  if (typeof process === "undefined") return false;
+  return process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]?.trim());
+}
 
-  const globalBinding = (globalThis as CloudflareGlobalEnv).__env__?.AI_RATE_LIMITER;
-  if (globalBinding && typeof globalBinding.limit === "function") {
-    return globalBinding;
+function extractValidIp(rawHeader: string | null | undefined): string | null {
+  if (!rawHeader) return null;
+  const candidate = rawHeader.split(",")[0]?.trim() ?? "";
+  if (!candidate || candidate.length > MAX_RATE_LIMIT_IP_LENGTH) {
+    return null;
   }
-
-  return undefined;
+  return isIP(candidate) !== 0 ? candidate : null;
 }
 
 /**
- * Derives a rate-limit key using Cloudflare's trusted edge-overwritten `cf-connecting-ip`
- * header when available, never trusting client-spoofable forwarding headers.
+ * Derives a rate-limit key using Vercel's edge-overwritten client IP headers
+ * (`x-real-ip` / `x-vercel-forwarded-for`) when running on Vercel, never trusting
+ * spoofable `cf-connecting-ip` or arbitrary forwarding headers.
+ * Returns `null` in Vercel production if no valid edge IP header is present so callers
+ * fail closed instead of sharing a single global bucket.
  */
-function resolveRateLimitKey(request: Request | undefined): string {
-  const cfIp = request?.headers.get("cf-connecting-ip")?.trim();
-  if (cfIp && cfIp.length <= MAX_RATE_LIMIT_IP_LENGTH) {
-    return `askGroq:cf:${cfIp}`;
+function resolveRateLimitKey(request: Request | undefined): string | null {
+  if (isVercelRuntime()) {
+    const trustedIp =
+      extractValidIp(request?.headers.get("x-real-ip")) ??
+      extractValidIp(request?.headers.get("x-vercel-forwarded-for"));
+    return trustedIp ? `askGroq:vercel:${trustedIp}` : null;
   }
+
   return "askGroq:local";
 }
 
@@ -406,8 +409,10 @@ export type RequestGroqOptions = {
   randomImpl?: (() => number) | undefined;
   nowImpl?: (() => number) | undefined;
   request?: Request | undefined;
-  rateLimiter?: CloudflareRateLimitBinding | undefined;
+  rateLimiter?: AiRateLimiter | undefined;
   fallbackRateLimiter?: InMemoryRateLimiter | undefined;
+  vercelCheckRateLimit?: VercelCheckRateLimitFn | undefined;
+  vercelRateLimitId?: string | undefined;
 };
 
 export async function requestGroqCompletion(
@@ -535,26 +540,67 @@ export async function requestGroqCompletion(
 async function enforceAiRateLimit(options?: RequestGroqOptions): Promise<AskGroqResult | null> {
   const request = options?.request ?? (await tryGetCurrentRequest());
   const rateLimitKey = resolveRateLimitKey(request);
-  const cloudflareLimiter = options?.rateLimiter ?? resolveCloudflareRateLimiter(request);
+  if (rateLimitKey === null) {
+    console.error("Missing trusted Vercel client IP; rejecting AI request");
+    return { text: null, error: RATE_LIMIT_ERROR_MESSAGE };
+  }
 
-  if (cloudflareLimiter) {
+  if (options?.rateLimiter) {
     try {
-      const outcome = await cloudflareLimiter.limit({ key: rateLimitKey });
+      const outcome = await options.rateLimiter.limit({ key: rateLimitKey });
       if (!outcome.success) {
-        console.error("Groq AI request blocked by Cloudflare rate limit");
+        console.error("Groq AI request blocked by configured rate limiter");
         return { text: null, error: RATE_LIMIT_ERROR_MESSAGE };
       }
       return null;
     } catch {
-      console.error("Cloudflare rate limit binding failed; falling back to local limiter");
+      console.error("Configured rate limiter failed; blocking AI request");
+      return { text: null, error: RATE_LIMIT_ERROR_MESSAGE };
     }
   }
 
-  const fallbackLimiter = options?.fallbackRateLimiter ?? defaultFallbackRateLimiter;
+  const configuredRuleId =
+    options?.vercelRateLimitId?.trim() ||
+    (typeof process !== "undefined" ? process.env["VERCEL_AI_RATE_LIMIT_ID"]?.trim() : undefined);
+  const isVercelProd =
+    isVercelRuntime() &&
+    (typeof process === "undefined" || process.env["NODE_ENV"] !== "development");
+  const shouldUseVercelFirewall =
+    Boolean(options?.vercelCheckRateLimit) || isVercelProd || Boolean(configuredRuleId);
+
+  if (shouldUseVercelFirewall) {
+    const ruleId = configuredRuleId || DEFAULT_VERCEL_FIREWALL_RULE_ID;
+    try {
+      const checkFn =
+        options?.vercelCheckRateLimit ?? (await import("@vercel/firewall")).checkRateLimit;
+      const outcome = await checkFn(ruleId, {
+        rateLimitKey,
+        timeout: VERCEL_FIREWALL_TIMEOUT_MS,
+        ...(request !== undefined ? { request } : {}),
+      });
+      if (outcome.rateLimited) {
+        console.error("Groq AI request blocked by Vercel Firewall rate limit");
+        return { text: null, error: RATE_LIMIT_ERROR_MESSAGE };
+      }
+      if (outcome.error) {
+        console.error(
+          `Vercel Firewall rate-limit rule '${ruleId}' unavailable (${outcome.error}); failing closed`,
+        );
+        return { text: null, error: AI_UNAVAILABLE_ERROR_MESSAGE };
+      }
+      return null;
+    } catch {
+      console.error(`Vercel Firewall rate-limit check failed for rule '${ruleId}'; failing closed`);
+      return { text: null, error: AI_UNAVAILABLE_ERROR_MESSAGE };
+    }
+  }
+
+  // Local development / unit tests only; production Vercel deployments never fall back here.
+  const localLimiter = options?.fallbackRateLimiter ?? defaultLocalRateLimiter;
   const nowMs = (options?.nowImpl ?? Date.now)();
-  const fallbackOutcome = fallbackLimiter.limit(rateLimitKey, nowMs);
-  if (!fallbackOutcome.success) {
-    console.error("Groq AI request blocked by fallback rate limit");
+  const localOutcome = localLimiter.limit(rateLimitKey, nowMs);
+  if (!localOutcome.success) {
+    console.error("Groq AI request blocked by local rate limit");
     return { text: null, error: RATE_LIMIT_ERROR_MESSAGE };
   }
 

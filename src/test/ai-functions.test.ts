@@ -10,7 +10,7 @@ import {
   parseRetryAfterMs,
   parseStrictHttpDateMs,
   requestGroqCompletion,
-} from "@/lib/ai.functions";
+} from "@/lib/ai.server";
 import { FUNDS, inr, num } from "@/lib/funds";
 import {
   ILLUSTRATIVE_DURATION_MONTHS,

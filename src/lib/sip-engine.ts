@@ -1,0 +1,263 @@
+/**
+ * Financial calculation engine for FinLit SIP decision-support simulations.
+ *
+ * Uses a deterministic month-by-month compounding model with end-of-month
+ * contributions and effective monthly return conversion.
+ */
+
+export type SipScenarioId = "continue" | "reduce" | "skip" | "pause";
+
+export type SipSimulationInput = {
+  /** Existing invested value at the start of the remaining duration (in ₹). */
+  readonly currentValue: number;
+  /** Original recurring monthly SIP amount (in ₹). */
+  readonly monthlySip: number;
+  /** Number of remaining months in the investment horizon. */
+  readonly durationMonths: number;
+  /** Target corpus for the investor's financial goal (in ₹). */
+  readonly targetCorpus: number;
+  /**
+   * Optional custom contribution for month 1 in the "reduce" scenario.
+   * Defaults to 50% of `monthlySip` when omitted.
+   */
+  readonly reducedFirstMonthSip?: number | undefined;
+};
+
+export type GoalStatus = "surplus" | "shortfall" | "on-target";
+
+export type SipScenarioResult = {
+  scenario: SipScenarioId;
+  /** Annual effective return assumption as a decimal (e.g. 0.10 for 10%). */
+  annualReturnRate: number;
+  /** Effective monthly return rate derived via (1 + annualReturnRate)^(1/12) - 1. */
+  monthlyReturnRate: number;
+  /** Final projected corpus at the end of `durationMonths` (in ₹). */
+  projectedCorpus: number;
+  /** Sum of monthly SIP contributions made during `durationMonths` (in ₹). */
+  totalContributions: number;
+  /** Investment gains earned during `durationMonths`: projectedCorpus - currentValue - totalContributions. */
+  estimatedGains: number;
+  /** Projected corpus minus the "continue" baseline at the same return rate (in ₹). */
+  differenceVsContinue: number;
+  /** Goal target used for comparison (in ₹). */
+  goalTarget: number;
+  /** Signed difference against `goalTarget`: positive = surplus, negative = shortfall. */
+  goalDelta: number;
+  /** Amount short of `goalTarget` (0 when goal is met or exceeded). */
+  goalShortfall: number;
+  /** Amount above `goalTarget` (0 when goal is not met). */
+  goalSurplus: number;
+  goalStatus: GoalStatus;
+};
+
+export const SAMPLE_INVESTOR_INPUT: SipSimulationInput = {
+  currentValue: 180_000,
+  monthlySip: 5_000,
+  durationMonths: 96,
+  targetCorpus: 1_000_000,
+};
+
+export const DEFAULT_RETURN_RATES = [0.06, 0.1, 0.12] as const;
+
+export const SIP_SCENARIO_IDS: readonly SipScenarioId[] = ["continue", "reduce", "skip", "pause"];
+
+const PAUSE_DURATION_MONTHS = 3;
+const GOAL_EPSILON = 1e-6;
+
+function assertNonNegativeFinite(value: number, fieldName: string): void {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new RangeError(`${fieldName} must be a finite non-negative number.`);
+  }
+}
+
+/**
+ * Converts an effective annual return rate (decimal, e.g. 0.12 for 12%)
+ * into an effective monthly compounding rate.
+ */
+export function toEffectiveMonthlyRate(annualReturnRate: number): number {
+  if (!Number.isFinite(annualReturnRate) || annualReturnRate <= -1) {
+    throw new RangeError("annualReturnRate must be a finite number > -1.");
+  }
+  if (annualReturnRate === 0) return 0;
+  return Math.pow(1 + annualReturnRate, 1 / 12) - 1;
+}
+
+/**
+ * Returns the contribution for a given 1-based month under the chosen scenario.
+ * Temporary changes (reduce, skip, pause) never mutate the original `monthlySip`.
+ */
+export function getContributionForMonth(
+  scenario: SipScenarioId,
+  month: number,
+  monthlySip: number,
+  reducedFirstMonthSip?: number,
+): number {
+  if (!Number.isInteger(month) || month < 1) {
+    throw new RangeError("month must be a positive integer (1-based).");
+  }
+  assertNonNegativeFinite(monthlySip, "monthlySip");
+  if (reducedFirstMonthSip !== undefined) {
+    assertNonNegativeFinite(reducedFirstMonthSip, "reducedFirstMonthSip");
+    if (reducedFirstMonthSip > monthlySip) {
+      throw new RangeError("reducedFirstMonthSip must not exceed monthlySip.");
+    }
+  }
+
+  switch (scenario) {
+    case "continue":
+      return monthlySip;
+    case "reduce":
+      return month === 1 ? (reducedFirstMonthSip ?? monthlySip / 2) : monthlySip;
+    case "skip":
+      return month === 1 ? 0 : monthlySip;
+    case "pause":
+      return month <= PAUSE_DURATION_MONTHS ? 0 : monthlySip;
+  }
+}
+
+function validateInput(input: SipSimulationInput): void {
+  assertNonNegativeFinite(input.currentValue, "currentValue");
+  assertNonNegativeFinite(input.monthlySip, "monthlySip");
+  if (!Number.isInteger(input.durationMonths) || input.durationMonths < 0) {
+    throw new RangeError("durationMonths must be a non-negative integer.");
+  }
+  assertNonNegativeFinite(input.targetCorpus, "targetCorpus");
+  if (input.reducedFirstMonthSip !== undefined) {
+    assertNonNegativeFinite(input.reducedFirstMonthSip, "reducedFirstMonthSip");
+    if (input.reducedFirstMonthSip > input.monthlySip) {
+      throw new RangeError("reducedFirstMonthSip must not exceed monthlySip.");
+    }
+  }
+}
+
+type RawSimulationResult = {
+  monthlyReturnRate: number;
+  projectedCorpus: number;
+  totalContributions: number;
+  estimatedGains: number;
+};
+
+function runMonthlySimulation(
+  input: SipSimulationInput,
+  scenario: SipScenarioId,
+  annualReturnRate: number,
+): RawSimulationResult {
+  const monthlyReturnRate = toEffectiveMonthlyRate(annualReturnRate);
+  let corpus = input.currentValue;
+  let totalContributions = 0;
+
+  for (let month = 1; month <= input.durationMonths; month += 1) {
+    // Grow existing corpus first, then add end-of-month SIP contribution.
+    corpus *= 1 + monthlyReturnRate;
+    const contribution = getContributionForMonth(
+      scenario,
+      month,
+      input.monthlySip,
+      input.reducedFirstMonthSip,
+    );
+    corpus += contribution;
+    totalContributions += contribution;
+  }
+
+  const estimatedGains = corpus - input.currentValue - totalContributions;
+
+  return {
+    monthlyReturnRate,
+    projectedCorpus: corpus,
+    totalContributions,
+    estimatedGains,
+  };
+}
+
+function buildScenarioResult(
+  input: SipSimulationInput,
+  scenario: SipScenarioId,
+  annualReturnRate: number,
+  raw: RawSimulationResult,
+  continueProjectedCorpus: number,
+): SipScenarioResult {
+  const differenceVsContinue =
+    scenario === "continue" ? 0 : raw.projectedCorpus - continueProjectedCorpus;
+  const rawGoalDelta = raw.projectedCorpus - input.targetCorpus;
+  const isOnTarget = Math.abs(rawGoalDelta) <= GOAL_EPSILON;
+  const goalDelta = isOnTarget ? 0 : rawGoalDelta;
+  const goalShortfall = isOnTarget ? 0 : Math.max(0, -rawGoalDelta);
+  const goalSurplus = isOnTarget ? 0 : Math.max(0, rawGoalDelta);
+  const goalStatus: GoalStatus = isOnTarget
+    ? "on-target"
+    : rawGoalDelta > 0
+      ? "surplus"
+      : "shortfall";
+
+  return {
+    scenario,
+    annualReturnRate,
+    monthlyReturnRate: raw.monthlyReturnRate,
+    projectedCorpus: raw.projectedCorpus,
+    totalContributions: raw.totalContributions,
+    estimatedGains: raw.estimatedGains,
+    differenceVsContinue,
+    goalTarget: input.targetCorpus,
+    goalDelta,
+    goalShortfall,
+    goalSurplus,
+    goalStatus,
+  };
+}
+
+/**
+ * Simulates a single SIP scenario for a given annual return assumption.
+ */
+export function simulateSipScenario(
+  input: SipSimulationInput,
+  scenario: SipScenarioId,
+  annualReturnRate: number,
+): SipScenarioResult {
+  validateInput(input);
+  const raw = runMonthlySimulation(input, scenario, annualReturnRate);
+  const continueCorpus =
+    scenario === "continue"
+      ? raw.projectedCorpus
+      : runMonthlySimulation(input, "continue", annualReturnRate).projectedCorpus;
+
+  return buildScenarioResult(input, scenario, annualReturnRate, raw, continueCorpus);
+}
+
+/**
+ * Compares all four SIP scenarios for a single annual return assumption.
+ */
+export function compareScenariosForRate(
+  input: SipSimulationInput,
+  annualReturnRate: number,
+): Record<SipScenarioId, SipScenarioResult> {
+  validateInput(input);
+
+  const continueRaw = runMonthlySimulation(input, "continue", annualReturnRate);
+  const reduceRaw = runMonthlySimulation(input, "reduce", annualReturnRate);
+  const skipRaw = runMonthlySimulation(input, "skip", annualReturnRate);
+  const pauseRaw = runMonthlySimulation(input, "pause", annualReturnRate);
+
+  const baselineCorpus = continueRaw.projectedCorpus;
+
+  return {
+    continue: buildScenarioResult(input, "continue", annualReturnRate, continueRaw, baselineCorpus),
+    reduce: buildScenarioResult(input, "reduce", annualReturnRate, reduceRaw, baselineCorpus),
+    skip: buildScenarioResult(input, "skip", annualReturnRate, skipRaw, baselineCorpus),
+    pause: buildScenarioResult(input, "pause", annualReturnRate, pauseRaw, baselineCorpus),
+  };
+}
+
+/**
+ * Runs all four SIP scenarios across all provided annual return assumptions.
+ */
+export function compareAllScenarios(
+  input: SipSimulationInput = SAMPLE_INVESTOR_INPUT,
+  annualReturnRates: readonly number[] = DEFAULT_RETURN_RATES,
+): SipScenarioResult[] {
+  validateInput(input);
+
+  return annualReturnRates.flatMap((rate) => {
+    const byScenario = compareScenariosForRate(input, rate);
+    return SIP_SCENARIO_IDS.map((scenarioId) => byScenario[scenarioId]);
+  });
+}

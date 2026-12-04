@@ -1,0 +1,233 @@
+@import "tailwindcss" source(none);
+@source "../src";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+  --radius-3xl: calc(var(--radius) + 12px);
+  --radius-4xl: calc(var(--radius) + 16px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-ring-offset-background: var(--background);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+}
+
+:root {
+  --radius: 0.75rem;
+  --ink: #ffffff;
+  --ink-muted: #d4d4d8;
+  --panel: #181818;
+  --white-btn: #fdfdfd;
+  --btn-ink: #050505;
+  --glass-fill: rgba(10, 10, 16, 0.74);
+  --glass-line: rgba(255, 255, 255, 0.1);
+
+  --background: oklch(0.08 0.015 280);
+  --foreground: oklch(0.985 0.004 280);
+  --card: oklch(0.13 0.02 280 / 78%);
+  --card-foreground: oklch(0.985 0.004 280);
+  --popover: oklch(0.13 0.02 280);
+  --popover-foreground: oklch(0.985 0.004 280);
+  --primary: oklch(0.72 0.18 286);
+  --primary-foreground: oklch(0.12 0.02 280);
+  --secondary: oklch(0.18 0.02 280);
+  --secondary-foreground: oklch(0.96 0.004 280);
+  --muted: oklch(0.18 0.018 280 / 82%);
+  --muted-foreground: oklch(0.75 0.02 275);
+  --accent: oklch(0.2 0.03 285);
+  --accent-foreground: oklch(0.985 0.004 280);
+  --destructive: oklch(0.68 0.2 22);
+  --destructive-foreground: oklch(0.985 0.004 280);
+  --success: oklch(0.74 0.16 160);
+  --success-foreground: oklch(0.14 0.03 160);
+  --warning: oklch(0.8 0.15 75);
+  --warning-foreground: oklch(0.16 0.04 75);
+  --border: oklch(1 0 0 / 11%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.72 0.18 286);
+  --chart-1: #a78bfa;
+  --chart-2: #34d399;
+  --chart-3: #38bdf8;
+  --chart-4: #fbbf24;
+  --chart-5: #f472b6;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--color-border);
+  }
+
+  html,
+  body {
+    min-height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow-x: clip;
+    background-color: #000000;
+    color: var(--ink);
+    font-family:
+      "Plus Jakarta Sans",
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: geometricPrecision;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  a:focus-visible,
+  button:focus-visible {
+    outline: 2px solid #a78bfa;
+    outline-offset: 3px;
+  }
+}
+
+/* Full-viewport looping globe video stage */
+.finlit-bg-stage {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background-color: #000000;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.finlit-bg {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: max(100vw, calc(100dvh * 1.6));
+  height: max(62.5vw, 100dvh);
+  background-color: #000000;
+}
+
+@supports not (height: 100dvh) {
+  .finlit-bg {
+    width: max(100vw, calc(100vh * 1.6));
+    height: max(62.5vw, 100vh);
+  }
+}
+
+.finlit-bg-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 51% 8%;
+  display: block;
+  background-color: #000000;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.9s linear;
+}
+
+.finlit-bg-video.is-active {
+  opacity: 1;
+}
+
+.finlit-bg-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 50% 25%, rgba(124, 58, 237, 0.14), transparent 58%),
+    linear-gradient(180deg, rgba(5, 5, 10, 0.56) 0%, rgba(5, 5, 10, 0.78) 65%, rgba(3, 3, 7, 0.9) 100%);
+}
+
+.glass-panel {
+  background: var(--glass-fill);
+  border: 1px solid var(--glass-line);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+}
+
+.pill-primary {
+  background: var(--white-btn);
+  color: var(--btn-ink);
+  transition:
+    background 0.18s ease,
+    transform 0.18s ease;
+}
+
+.pill-primary:hover {
+  background: #ffffff;
+}
+
+.pill-glass {
+  background: rgba(24, 24, 28, 0.84);
+  color: var(--ink-muted);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease;
+}
+
+.pill-glass:hover {
+  background: rgba(36, 36, 44, 0.92);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+@keyframes finlitRise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.finlit-enter {
+  animation: finlitRise 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .finlit-enter {
+    animation: none !important;
+  }
+  .finlit-bg-video {
+    transition: none !important;
+  }
+}

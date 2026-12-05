@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Loader2, MessageSquare, Send } from "lucide-react";
 import { submitFeedbackFn } from "@/lib/feedback.functions";
 import {
@@ -31,6 +31,14 @@ export function FeedbackSection({ onSubmitFeedback }: FeedbackSectionProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const trimmedLength = message.trim().length;
 
@@ -67,6 +75,9 @@ export function FeedbackSection({ onSubmitFeedback }: FeedbackSectionProps) {
         onSubmitFeedback ??
         ((validatedPayload: SubmitFeedbackInput) => submitFeedbackFn({ data: validatedPayload }));
       const result = await submitHandler(payload);
+      if (!mountedRef.current) {
+        return;
+      }
 
       if (!result.ok) {
         setErrorMessage(result.error?.trim() || DEFAULT_GENERIC_ERROR);
@@ -80,10 +91,15 @@ export function FeedbackSection({ onSubmitFeedback }: FeedbackSectionProps) {
       setWebsite("");
       setSuccessMessage(SUCCESS_MESSAGE);
     } catch {
+      if (!mountedRef.current) {
+        return;
+      }
       setErrorMessage(DEFAULT_GENERIC_ERROR);
     } finally {
-      submittingRef.current = false;
-      setIsSubmitting(false);
+      if (mountedRef.current) {
+        submittingRef.current = false;
+        setIsSubmitting(false);
+      }
     }
   }
 

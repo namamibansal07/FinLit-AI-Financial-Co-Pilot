@@ -1,11 +1,29 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { askGroqMock, submitFeedbackFnMock, getUserPortfolioFnMock } = vi.hoisted(() => ({
+const {
+  askGroqMock,
+  submitFeedbackFnMock,
+  getUserPortfolioFnMock,
+  signInWithPasswordMock,
+  signOutMock,
+  getUserMock,
+  onAuthStateChangeMock,
+  isConfiguredMock,
+} = vi.hoisted(() => ({
   askGroqMock: vi.fn(),
   submitFeedbackFnMock: vi.fn(),
   getUserPortfolioFnMock: vi.fn(),
+  signInWithPasswordMock: vi.fn(),
+  signOutMock: vi.fn(),
+  getUserMock: vi.fn(),
+  onAuthStateChangeMock: vi.fn(),
+  isConfiguredMock: vi.fn(),
 }));
+
+let authListener:
+  | ((event: string, session?: { user?: { id: string; email?: string | null } } | null) => void)
+  | null = null;
 
 vi.mock("@/lib/ai.functions", () => ({
   askGroq: askGroqMock,
@@ -30,8 +48,19 @@ vi.mock("@/lib/portfolio.functions", () => ({
 }));
 
 vi.mock("@/lib/supabase.client", () => ({
-  isSupabaseBrowserConfigured: () => false,
-  getSupabaseBrowserClient: () => null,
+  isSupabaseBrowserConfigured: isConfiguredMock,
+  getSupabaseBrowserClient: () => ({
+    auth: {
+      signUp: vi.fn(),
+      signInWithPassword: signInWithPasswordMock,
+      signOut: signOutMock,
+      resend: vi.fn(),
+      resetPasswordForEmail: vi.fn(),
+      updateUser: vi.fn(),
+      getUser: getUserMock,
+      onAuthStateChange: onAuthStateChangeMock,
+    },
+  }),
 }));
 
 import { FeedbackSection } from "@/components/FeedbackSection";
@@ -41,7 +70,28 @@ beforeEach(() => {
   askGroqMock.mockReset();
   submitFeedbackFnMock.mockReset();
   getUserPortfolioFnMock.mockReset();
+  signInWithPasswordMock.mockReset();
+  signOutMock.mockReset();
+  getUserMock.mockReset();
+  onAuthStateChangeMock.mockReset();
+  isConfiguredMock.mockReset();
+  authListener = null;
+
+  isConfiguredMock.mockReturnValue(false);
   getUserPortfolioFnMock.mockResolvedValue({ goals: [], investments: [] });
+  signOutMock.mockResolvedValue({ error: null });
+  getUserMock.mockResolvedValue({ data: { user: null }, error: null });
+  onAuthStateChangeMock.mockImplementation(
+    (
+      cb: (
+        event: string,
+        session?: { user?: { id: string; email?: string | null } } | null,
+      ) => void,
+    ) => {
+      authListener = cb;
+      return { data: { subscription: { unsubscribe: vi.fn() } } };
+    },
+  );
 });
 
 describe("FeedbackSection UI behavior", () => {
@@ -206,5 +256,258 @@ describe("FinLitApp guest and signed-in feedback placement", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Thank you! Your feedback has been sent.",
     );
+  });
+
+  it("clears draft, error, and success feedback state when a guest signs in", async () => {
+    isConfiguredMock.mockReturnValue(true);
+    const signedInUser = {
+      id: "user-signin-1",
+      email: "asha@example.com",
+      email_confirmed_at: "2026-01-01T00:00:00Z",
+      user_metadata: { full_name: "Asha Mehta" },
+    };
+
+    signInWithPasswordMock.mockImplementation(async () => {
+      getUserMock.mockResolvedValue({ data: { user: signedInUser }, error: null });
+      return { data: { user: signedInUser }, error: null };
+    });
+    submitFeedbackFnMock.mockResolvedValueOnce({ ok: true, error: null });
+
+    render(<FinLitApp initialUser={null} initialPortfolio={null} />);
+
+    // Guest submits feedback to produce a success status banner, then fills a new draft + validation alert.
+    fireEvent.change(screen.getByLabelText(/feedback message/i), {
+      target: { value: "Guest feedback message before sign-in." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send feedback" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Thank you! Your feedback has been sent.",
+    );
+
+    fireEvent.change(screen.getByLabelText(/^name/i), { target: { value: "Guest Name" } });
+    fireEvent.change(screen.getByLabelText(/^email/i), { target: { value: "bad-email" } });
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "bug" } });
+    fireEvent.change(screen.getByLabelText(/feedback message/i), {
+      target: { value: "Draft typed while guest." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send feedback" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/valid email/i);
+
+    // Sign in through AuthModal
+    fireEvent.click(screen.getAllByRole("button", { name: /sign in/i })[0]!);
+    const dialog = screen.getByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/email address/i), {
+      target: { value: "asha@example.com" },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/^password$/i), {
+      target: { value: "Password123!" },
+    });
+    const submitSignInBtn = within(dialog)
+      .getAllByRole("button", { name: /^sign in$/i })
+      .find((button) => (button as HTMLButtonElement).type === "submit")!;
+    fireEvent.click(submitSignInBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Your personal portfolio & goals are active\./i)).toBeInTheDocument();
+    });
+
+    expect((screen.getByLabelText(/^name/i) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/^email/i) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/category/i) as HTMLSelectElement).value).toBe("general");
+    expect((screen.getByLabelText(/feedback message/i) as HTMLTextAreaElement).value).toBe("");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Feedback remains functional after signing in
+    submitFeedbackFnMock.mockResolvedValueOnce({ ok: true, error: null });
+    fireEvent.change(screen.getByLabelText(/feedback message/i), {
+      target: { value: "Signed-in feedback works cleanly." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send feedback" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Thank you! Your feedback has been sent.",
+    );
+  });
+
+  it("preserves feedback draft when sign-out is cancelled and clears all feedback state on confirmed sign-out", async () => {
+    isConfiguredMock.mockReturnValue(true);
+    const userA = {
+      id: "user-a",
+      email: "usera@example.com",
+      email_confirmed_at: "2026-01-01T00:00:00Z",
+      user_metadata: { full_name: "User Alpha" },
+    };
+    getUserMock.mockResolvedValue({ data: { user: userA }, error: null });
+
+    render(
+      <FinLitApp
+        initialUser={{
+          id: "user-a",
+          email: "usera@example.com",
+          emailConfirmed: true,
+          fullName: "User Alpha",
+        }}
+        initialPortfolio={{ goals: [], investments: [] }}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText(/^name/i), { target: { value: "Alpha" } });
+    fireEvent.change(screen.getByLabelText(/^email/i), { target: { value: "alpha@example.com" } });
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "feature" } });
+    fireEvent.change(screen.getByLabelText(/feedback message/i), {
+      target: { value: "My unsent draft before sign-out check." },
+    });
+
+    // Open sign-out confirmation and cancel: draft must stay intact
+    fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+    const signOutDialog = screen.getByRole("dialog");
+    expect(
+      within(signOutDialog).getByRole("heading", { name: /are you sure you want to sign out/i }),
+    ).toBeInTheDocument();
+    fireEvent.click(within(signOutDialog).getByRole("button", { name: /cancel/i }));
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect((screen.getByLabelText(/^name/i) as HTMLInputElement).value).toBe("Alpha");
+    expect((screen.getByLabelText(/^email/i) as HTMLInputElement).value).toBe("alpha@example.com");
+    expect((screen.getByLabelText(/category/i) as HTMLSelectElement).value).toBe("feature");
+    expect((screen.getByLabelText(/feedback message/i) as HTMLTextAreaElement).value).toBe(
+      "My unsent draft before sign-out check.",
+    );
+
+    // Confirm sign-out: returns to guest mode and resets all feedback fields
+    getUserMock.mockResolvedValue({ data: { user: null }, error: null });
+    fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: /^sign out$/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/guest demo/i)).toBeInTheDocument();
+    });
+
+    expect((screen.getByLabelText(/^name/i) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/^email/i) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/category/i) as HTMLSelectElement).value).toBe("general");
+    expect((screen.getByLabelText(/feedback message/i) as HTMLTextAreaElement).value).toBe("");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Feedback remains usable in guest mode
+    submitFeedbackFnMock.mockResolvedValueOnce({ ok: true, error: null });
+    fireEvent.change(screen.getByLabelText(/feedback message/i), {
+      target: { value: "Guest feedback after sign-out works." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send feedback" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Thank you! Your feedback has been sent.",
+    );
+  });
+
+  it("clears previous user feedback state when switching directly between two authenticated users", async () => {
+    isConfiguredMock.mockReturnValue(true);
+    const userA = {
+      id: "user-1",
+      email: "first@example.com",
+      email_confirmed_at: "2026-01-01T00:00:00Z",
+      user_metadata: { full_name: "First Investor" },
+    };
+    const userB = {
+      id: "user-2",
+      email: "second@example.com",
+      email_confirmed_at: "2026-01-01T00:00:00Z",
+      user_metadata: { full_name: "Second Investor" },
+    };
+    getUserMock.mockResolvedValue({ data: { user: userA }, error: null });
+
+    render(
+      <FinLitApp
+        initialUser={{
+          id: userA.id,
+          email: userA.email,
+          emailConfirmed: true,
+          fullName: "First Investor",
+        }}
+        initialPortfolio={{ goals: [], investments: [] }}
+      />,
+    );
+
+    submitFeedbackFnMock.mockResolvedValueOnce({ ok: true, error: null });
+    fireEvent.change(screen.getByLabelText(/feedback message/i), {
+      target: { value: "User A submitted message." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send feedback" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Thank you! Your feedback has been sent.",
+    );
+
+    fireEvent.change(screen.getByLabelText(/^name/i), { target: { value: "First Investor" } });
+    fireEvent.change(screen.getByLabelText(/^email/i), { target: { value: "first@example.com" } });
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "other" } });
+    fireEvent.change(screen.getByLabelText(/feedback message/i), {
+      target: { value: "User A second draft." },
+    });
+
+    getUserMock.mockResolvedValue({ data: { user: userB }, error: null });
+    await act(async () => {
+      authListener?.("SIGNED_IN", { user: { id: userB.id, email: userB.email } });
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Second Investor/).length).toBeGreaterThanOrEqual(1);
+    });
+
+    expect((screen.getByLabelText(/^name/i) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/^email/i) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/category/i) as HTMLSelectElement).value).toBe("general");
+    expect((screen.getByLabelText(/feedback message/i) as HTMLTextAreaElement).value).toBe("");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("ignores stale in-flight feedback completion if auth transition unmounts the previous form", async () => {
+    isConfiguredMock.mockReturnValue(true);
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const signedInUser = {
+      id: "user-inflight-1",
+      email: "next@example.com",
+      email_confirmed_at: "2026-01-01T00:00:00Z",
+      user_metadata: { full_name: "Next User" },
+    };
+
+    let resolvePending: ((value: { ok: boolean; error: string | null }) => void) | undefined;
+    submitFeedbackFnMock.mockImplementationOnce(
+      () =>
+        new Promise<{ ok: boolean; error: string | null }>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+
+    render(<FinLitApp initialUser={null} initialPortfolio={null} />);
+
+    fireEvent.change(screen.getByLabelText(/feedback message/i), {
+      target: { value: "In-flight guest submission before auth switch." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send feedback" }));
+    expect(submitFeedbackFnMock).toHaveBeenCalledTimes(1);
+
+    getUserMock.mockResolvedValue({ data: { user: signedInUser }, error: null });
+    await act(async () => {
+      authListener?.("SIGNED_IN", { user: { id: signedInUser.id, email: signedInUser.email } });
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Next User/).length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Resolving guest's in-flight request after unmount must not update the new user's form or warn
+    await act(async () => {
+      resolvePending?.({ ok: true, error: null });
+    });
+
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect((screen.getByLabelText(/feedback message/i) as HTMLTextAreaElement).value).toBe("");
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    consoleErrorSpy.mockRestore();
   });
 });

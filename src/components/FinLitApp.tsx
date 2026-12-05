@@ -1024,7 +1024,7 @@ export function FinLitApp({
         </main>
 
         <footer className="mx-auto w-full max-w-5xl px-3.5 pt-2 pb-10 sm:px-6 sm:pb-12">
-          <FeedbackSection />
+          <FeedbackSection key={user?.id ?? "guest"} />
         </footer>
       </div>
 

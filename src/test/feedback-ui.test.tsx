@@ -374,19 +374,41 @@ describe("FinLitApp guest and signed-in feedback placement", () => {
       "My unsent draft before sign-out check.",
     );
 
-    // Confirm sign-out: returns to guest mode and resets all feedback fields
+    // Confirm sign-out: draft is discarded immediately while sign-out is still pending and stays blank in guest mode
+    let resolveSignOut: ((value: { error: null }) => void) | undefined;
+    signOutMock.mockImplementationOnce(
+      () =>
+        new Promise<{ error: null }>((resolve) => {
+          resolveSignOut = resolve;
+        }),
+    );
     getUserMock.mockResolvedValue({ data: { user: null }, error: null });
+
     fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
     fireEvent.click(
       within(screen.getByRole("dialog")).getByRole("button", { name: /^sign out$/i }),
     );
 
+    expect((screen.getByLabelText(/^name/i) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/^email/i) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/category/i) as HTMLSelectElement).value).toBe("general");
+    expect((screen.getByLabelText(/feedback message/i) as HTMLTextAreaElement).value).toBe("");
+
+    await act(async () => {
+      resolveSignOut?.({ error: null });
+    });
+
     await waitFor(() => {
       expect(screen.getByText(/guest demo/i)).toBeInTheDocument();
     });
 
-    expect((screen.getByLabelText(/^name/i) as HTMLInputElement).value).toBe("");
-    expect((screen.getByLabelText(/^email/i) as HTMLInputElement).value).toBe("");
+    const guestNameInput = screen.getByLabelText(/^name/i) as HTMLInputElement;
+    const guestEmailInput = screen.getByLabelText(/^email/i) as HTMLInputElement;
+    expect(guestNameInput.value).toBe("");
+    expect(guestEmailInput.value).toBe("");
+    expect(guestNameInput).toHaveAttribute("autocomplete", "off");
+    expect(guestEmailInput).toHaveAttribute("autocomplete", "off");
+    expect(guestNameInput.form).toHaveAttribute("autocomplete", "off");
     expect((screen.getByLabelText(/category/i) as HTMLSelectElement).value).toBe("general");
     expect((screen.getByLabelText(/feedback message/i) as HTMLTextAreaElement).value).toBe("");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();

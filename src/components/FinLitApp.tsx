@@ -129,6 +129,7 @@ export function FinLitApp({
   );
   const [recoveryEmail, setRecoveryEmail] = useState<string | null>(initialRecoveryEmail);
   const [authResetCounter, setAuthResetCounter] = useState(0);
+  const [feedbackResetCounter, setFeedbackResetCounter] = useState(0);
   const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
   const [authBannerError, setAuthBannerError] = useState<string | null>(null);
@@ -397,6 +398,7 @@ export function FinLitApp({
 
     setIsSigningOut(true);
     setAuthBannerError(null);
+    setFeedbackResetCounter((count) => count + 1);
     try {
       if (!(await checkSupabaseBrowserConfigured())) {
         setSignOutConfirmOpen(false);
@@ -1024,7 +1026,7 @@ export function FinLitApp({
         </main>
 
         <footer className="mx-auto w-full max-w-5xl px-3.5 pt-2 pb-10 sm:px-6 sm:pb-12">
-          <FeedbackSection key={user?.id ?? "guest"} />
+          <FeedbackSection key={`${user?.id ?? "guest"}-${feedbackResetCounter}`} />
         </footer>
       </div>
 

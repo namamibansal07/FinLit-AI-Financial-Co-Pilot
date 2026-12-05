@@ -30,11 +30,13 @@ export function FeedbackSection({ onSubmitFeedback }: FeedbackSectionProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
+    formRef.current?.reset();
     return () => {
       mountedRef.current = false;
     };
@@ -89,6 +91,7 @@ export function FeedbackSection({ onSubmitFeedback }: FeedbackSectionProps) {
       setCategory("general");
       setMessage("");
       setWebsite("");
+      formRef.current?.reset();
       setSuccessMessage(SUCCESS_MESSAGE);
     } catch {
       if (!mountedRef.current) {
@@ -134,7 +137,9 @@ export function FeedbackSection({ onSubmitFeedback }: FeedbackSectionProps) {
         </div>
 
         <form
+          ref={formRef}
           onSubmit={(event) => void handleSubmit(event)}
+          autoComplete="off"
           noValidate
           className="space-y-4 lg:col-span-7"
         >
@@ -165,9 +170,9 @@ export function FeedbackSection({ onSubmitFeedback }: FeedbackSectionProps) {
               </label>
               <input
                 id="feedback-name"
-                name="name"
+                name="feedback-name"
                 type="text"
-                autoComplete="name"
+                autoComplete="off"
                 maxLength={MAX_FEEDBACK_NAME_LENGTH}
                 value={name}
                 onChange={(event) => {
@@ -189,9 +194,9 @@ export function FeedbackSection({ onSubmitFeedback }: FeedbackSectionProps) {
               </label>
               <input
                 id="feedback-email"
-                name="email"
+                name="feedback-email"
                 type="email"
-                autoComplete="email"
+                autoComplete="off"
                 maxLength={MAX_FEEDBACK_EMAIL_LENGTH}
                 value={email}
                 onChange={(event) => {

@@ -431,6 +431,17 @@ describe("FinLit Phase 2 Stage 1 personal portfolio & onboarding", () => {
     getUserPortfolioMock.mockResolvedValueOnce({ goals: [], investments: [] });
     fireEvent.click(screen.getByRole("button", { name: /Delete investment Zero Start Holding/i }));
 
+    const confirmDialog = screen.getByRole("dialog");
+    expect(within(confirmDialog).getByText(/Zero Start Holding/)).toBeInTheDocument();
+    expect(deleteInvestmentMock).not.toHaveBeenCalled();
+
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: /^Delete$/i }));
+
+    await waitFor(() =>
+      expect(deleteInvestmentMock).toHaveBeenCalledWith({
+        data: { investmentId: INV_1_UUID },
+      }),
+    );
     expect(
       await screen.findByRole("heading", { name: "Start your finance journey." }),
     ).toBeInTheDocument();
@@ -833,5 +844,207 @@ describe("FinLit Phase 2 Stage 1 personal portfolio & onboarding", () => {
     await waitFor(() => expect(supabaseSignOutMock).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/Guest demo/i)).toBeInTheDocument();
     expect(screen.queryByText("Confirmed Signout Fund")).not.toBeInTheDocument();
+  });
+
+  it("opens, cancels via Cancel/Escape/backdrop, deduplicates, handles failures, and confirms investment deletion", async () => {
+    mockSignedInBrowserUser(VERIFIED_USER);
+    const goal = makeGoal({ id: GOAL_HOUSE_UUID, name: "Home Corpus" });
+    const inv = makeInvestment({
+      id: INV_1_UUID,
+      goalId: goal.id,
+      fundName: "Nifty Index Direct",
+    });
+
+    render(
+      <FinLitApp
+        initialUser={VERIFIED_USER}
+        initialPortfolio={{ goals: [goal], investments: [inv] }}
+      />,
+    );
+
+    // 1. Clicking investment trash icon opens confirmation naming the fund without calling delete
+    fireEvent.click(screen.getByRole("button", { name: /Delete investment Nifty Index Direct/i }));
+    const dialog = screen.getByRole("dialog");
+    expect(
+      within(dialog).getByRole("heading", { name: /Delete investment "Nifty Index Direct"\?/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "This investment will be permanently deleted. This action cannot be undone.",
+      ),
+    ).toBeInTheDocument();
+    expect(deleteInvestmentMock).not.toHaveBeenCalled();
+
+    // 2. Cancel button closes dialog without deleting
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteInvestmentMock).not.toHaveBeenCalled();
+
+    // 3. Escape cancels without deleting
+    fireEvent.click(screen.getByRole("button", { name: /Delete investment Nifty Index Direct/i }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteInvestmentMock).not.toHaveBeenCalled();
+
+    // 4. Backdrop click cancels without deleting
+    fireEvent.click(screen.getByRole("button", { name: /Delete investment Nifty Index Direct/i }));
+    const backdrop = screen.getByRole("dialog").parentElement!;
+    fireEvent.click(backdrop);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteInvestmentMock).not.toHaveBeenCalled();
+
+    // 5. Failure keeps dialog open with alert error and does not falsely report success
+    deleteInvestmentMock.mockResolvedValueOnce({
+      data: null,
+      error: "Could not remove this investment. Please try again.",
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Delete investment Nifty Index Direct/i }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /^Delete$/i }));
+
+    expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent(
+      "Could not remove this investment. Please try again.",
+    );
+    expect(screen.queryByText(/Removed investment\./i)).not.toBeInTheDocument();
+
+    // 6. Duplicate clicks while pending cannot send multiple requests; confirm refreshes and closes
+    let resolveDelete!: (value: { data: { id: string } | null; error: string | null }) => void;
+    deleteInvestmentMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+    getUserPortfolioMock.mockResolvedValueOnce({ goals: [goal], investments: [] });
+
+    const deleteBtn = within(screen.getByRole("dialog")).getByRole("button", { name: /^Delete$/i });
+    fireEvent.click(deleteBtn);
+    fireEvent.click(deleteBtn);
+    expect(deleteInvestmentMock).toHaveBeenCalledTimes(2); // 1 earlier failure + 1 pending attempt
+    expect(
+      within(screen.getByRole("dialog")).getByRole("button", { name: /Deleting/i }),
+    ).toBeDisabled();
+
+    resolveDelete({ data: { id: INV_1_UUID }, error: null });
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText(/Removed investment\./i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Start your finance journey." }),
+    ).toBeInTheDocument();
+  });
+
+  it("confirms financial goal deletion from Dashboard and PortfolioOnboarding with unlinking explanation", async () => {
+    mockSignedInBrowserUser(VERIFIED_USER);
+    const goal = makeGoal({ id: GOAL_HOUSE_UUID, name: "Home Down Payment" });
+    const linkedInv = makeInvestment({
+      id: INV_1_UUID,
+      goalId: goal.id,
+      fundName: "Core Flexi Fund",
+    });
+
+    // Dashboard path (goal has linked investment)
+    const { rerender } = render(
+      <FinLitApp
+        initialUser={VERIFIED_USER}
+        initialPortfolio={{ goals: [goal], investments: [linkedInv] }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Delete goal Home Down Payment/i }));
+    const dashDialog = screen.getByRole("dialog");
+    expect(
+      within(dashDialog).getByRole("heading", {
+        name: /Delete financial goal "Home Down Payment"\?/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(dashDialog).getByText(
+        "This financial goal will be permanently deleted. This action cannot be undone.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dashDialog).getByText(/Investments linked to this goal will NOT be deleted/i),
+    ).toBeInTheDocument();
+    expect(
+      within(dashDialog).getByText(/become unlinked from the deleted goal/i),
+    ).toBeInTheDocument();
+    expect(deleteFinancialGoalMock).not.toHaveBeenCalled();
+
+    // Cancel from Dashboard
+    fireEvent.click(within(dashDialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteFinancialGoalMock).not.toHaveBeenCalled();
+
+    // Escape and backdrop cancel on goal dialog
+    fireEvent.click(screen.getByRole("button", { name: /Delete goal Home Down Payment/i }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Delete goal Home Down Payment/i }));
+    fireEvent.click(screen.getByRole("dialog").parentElement!);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Confirm deletion from Dashboard: linked investment stays in portfolio unlinked
+    deleteFinancialGoalMock.mockResolvedValueOnce({ data: { id: GOAL_HOUSE_UUID }, error: null });
+    getUserPortfolioMock.mockResolvedValueOnce({
+      goals: [],
+      investments: [{ ...linkedInv, goalId: null }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Delete goal Home Down Payment/i }));
+    const dashDeleteBtn = within(screen.getByRole("dialog")).getByRole("button", {
+      name: /^Delete$/i,
+    });
+    fireEvent.click(dashDeleteBtn);
+    fireEvent.click(dashDeleteBtn);
+
+    await waitFor(() => expect(deleteFinancialGoalMock).toHaveBeenCalledTimes(1));
+    expect(deleteFinancialGoalMock).toHaveBeenCalledWith({
+      data: { goalId: GOAL_HOUSE_UUID },
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText(/Removed financial goal\./i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Pause SIP for Core Flexi Fund/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/No linked goal/i)).toBeInTheDocument();
+
+    // PortfolioOnboarding path (investments empty, saved goals listed)
+    const onboardingGoal = makeGoal({ id: GOAL_RETIRE_UUID, name: "Retirement Fund" });
+    rerender(
+      <FinLitApp
+        initialUser={VERIFIED_USER}
+        initialPortfolio={{ goals: [onboardingGoal], investments: [] }}
+      />,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Start your finance journey." }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Delete goal Retirement Fund/i }));
+
+    const onboardingDialog = screen.getByRole("dialog");
+    expect(
+      within(onboardingDialog).getByRole("heading", {
+        name: /Delete financial goal "Retirement Fund"\?/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(onboardingDialog).getByText(
+        "This financial goal will be permanently deleted. This action cannot be undone.",
+      ),
+    ).toBeInTheDocument();
+    expect(deleteFinancialGoalMock).toHaveBeenCalledTimes(1);
+
+    deleteFinancialGoalMock.mockResolvedValueOnce({ data: { id: GOAL_RETIRE_UUID }, error: null });
+    getUserPortfolioMock.mockResolvedValueOnce({ goals: [], investments: [] });
+    fireEvent.click(within(onboardingDialog).getByRole("button", { name: /^Delete$/i }));
+
+    await waitFor(() => expect(deleteFinancialGoalMock).toHaveBeenCalledTimes(2));
+    expect(deleteFinancialGoalMock).toHaveBeenLastCalledWith({
+      data: { goalId: GOAL_RETIRE_UUID },
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText(/Removed financial goal\./i)).toBeInTheDocument();
   });
 });

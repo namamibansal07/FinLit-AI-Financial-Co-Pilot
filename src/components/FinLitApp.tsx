@@ -55,6 +55,13 @@ import { checkSupabaseBrowserConfigured, getBrowserSupabaseClient } from "@/lib/
 
 type View = "dashboard" | "decision" | "impact" | "confirmation";
 
+type DeleteConfirmTarget = {
+  kind: "goal" | "investment";
+  id: string;
+  name: string;
+  linkedInvestmentCount?: number;
+};
+
 const STEPS: readonly { id: View; num: number; label: string }[] = [
   { id: "dashboard", num: 1, label: "Dashboard" },
   { id: "decision", num: 2, label: "Decision" },
@@ -122,6 +129,8 @@ export function FinLitApp({
   const [investmentModalOpen, setInvestmentModalOpen] = useState(false);
   const [deletingGoalId, setDeletingGoalId] = useState<string | null>(null);
   const [deletingInvestmentId, setDeletingInvestmentId] = useState<string | null>(null);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<DeleteConfirmTarget | null>(null);
+  const [deleteConfirmError, setDeleteConfirmError] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(initialRecoveryEmail !== null);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>("signIn");
   const [authModalStep, setAuthModalStep] = useState<AuthModalStep | undefined>(
@@ -145,6 +154,8 @@ export function FinLitApp({
   );
   const passwordRecoveryActiveRef = useRef(initialRecoveryEmail !== null);
   const mountedRef = useRef(true);
+  const deleteInFlightRef = useRef(false);
+  const cancelDeleteBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -246,6 +257,9 @@ export function FinLitApp({
       setPortfolioError(null);
       setDeletingGoalId(null);
       setDeletingInvestmentId(null);
+      setDeleteConfirmTarget(null);
+      setDeleteConfirmError(null);
+      deleteInFlightRef.current = false;
 
       if (!nextUserId) {
         setAuthResetCounter((count) => count + 1);
@@ -393,6 +407,21 @@ export function FinLitApp({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [signOutConfirmOpen, isSigningOut]);
 
+  const isDeletingPortfolioItem = Boolean(deletingGoalId || deletingInvestmentId);
+
+  useEffect(() => {
+    if (!deleteConfirmTarget) return;
+    cancelDeleteBtnRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !deleteInFlightRef.current) {
+        setDeleteConfirmTarget(null);
+        setDeleteConfirmError(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [deleteConfirmTarget]);
+
   const handleSignOut = async () => {
     if (isSigningOut) return;
 
@@ -495,52 +524,92 @@ export function FinLitApp({
     return result;
   };
 
-  const handleDeleteGoal = async (goalId: string) => {
-    if (deletingGoalId) return;
-    setDeletingGoalId(goalId);
-    setPortfolioError(null);
-    setPortfolioStatus(null);
-    try {
-      const result = await deleteFinancialGoalFn({ data: { goalId } });
-      if (result.error) {
-        setPortfolioError(result.error);
-        return;
-      }
-      const freshPortfolio = await getUserPortfolioFn().catch(() => null);
-      if (freshPortfolio) {
-        setPortfolio(freshPortfolio);
-      } else {
-        setPortfolio((prev) =>
-          prev
-            ? {
-                goals: prev.goals.filter((goal) => goal.id !== goalId),
-                investments: prev.investments.map((inv) =>
-                  inv.goalId === goalId ? { ...inv, goalId: null } : inv,
-                ),
-              }
-            : null,
-        );
-      }
-      setPortfolioStatus("Removed financial goal.");
-    } catch {
-      setPortfolioError("Unable to remove financial goal right now. Please try again.");
-    } finally {
-      setDeletingGoalId(null);
-    }
+  const requestDeleteGoal = async (goalId: string) => {
+    if (deleteInFlightRef.current) return;
+    const goal = portfolio?.goals.find((item) => item.id === goalId);
+    if (!goal) return;
+    const linkedInvestmentCount = (portfolio?.investments ?? []).filter(
+      (item) => item.goalId === goal.id,
+    ).length;
+    setDeleteConfirmError(null);
+    setDeleteConfirmTarget({
+      kind: "goal",
+      id: goal.id,
+      name: goal.name,
+      linkedInvestmentCount,
+    });
   };
 
-  const handleDeleteInvestment = async (investmentId: string) => {
-    if (deletingInvestmentId) return;
-    setDeletingInvestmentId(investmentId);
+  const requestDeleteInvestment = async (investmentId: string) => {
+    if (deleteInFlightRef.current) return;
+    const investment = portfolio?.investments.find((item) => item.id === investmentId);
+    if (!investment) return;
+    setDeleteConfirmError(null);
+    setDeleteConfirmTarget({
+      kind: "investment",
+      id: investment.id,
+      name: investment.fundName,
+    });
+  };
+
+  const closeDeleteConfirmDialog = () => {
+    if (deleteInFlightRef.current) return;
+    setDeleteConfirmTarget(null);
+    setDeleteConfirmError(null);
+  };
+
+  const handleConfirmDelete = async () => {
+    const target = deleteConfirmTarget;
+    if (!target || deleteInFlightRef.current) return;
+
+    deleteInFlightRef.current = true;
+    setDeleteConfirmError(null);
     setPortfolioError(null);
     setPortfolioStatus(null);
+
+    if (target.kind === "goal") {
+      setDeletingGoalId(target.id);
+      try {
+        const result = await deleteFinancialGoalFn({ data: { goalId: target.id } });
+        if (result.error) {
+          setDeleteConfirmError(result.error);
+          return;
+        }
+        const freshPortfolio = await getUserPortfolioFn().catch(() => null);
+        if (freshPortfolio) {
+          setPortfolio(freshPortfolio);
+        } else {
+          setPortfolio((prev) =>
+            prev
+              ? {
+                  goals: prev.goals.filter((goal) => goal.id !== target.id),
+                  investments: prev.investments.map((inv) =>
+                    inv.goalId === target.id ? { ...inv, goalId: null } : inv,
+                  ),
+                }
+              : null,
+          );
+        }
+        setDeleteConfirmTarget(null);
+        setDeleteConfirmError(null);
+        setPortfolioStatus("Removed financial goal.");
+      } catch {
+        setDeleteConfirmError("Unable to remove financial goal right now. Please try again.");
+      } finally {
+        deleteInFlightRef.current = false;
+        setDeletingGoalId(null);
+      }
+      return;
+    }
+
+    setDeletingInvestmentId(target.id);
     try {
-      const result = await deleteInvestmentFn({ data: { investmentId } });
+      const result = await deleteInvestmentFn({ data: { investmentId: target.id } });
       if (result.error) {
-        setPortfolioError(result.error);
+        setDeleteConfirmError(result.error);
         return;
       }
-      if (selectedPersonalId === investmentId) {
+      if (selectedPersonalId === target.id) {
         setSelectedPersonalId(null);
         setSelectedDecision(null);
         resetAiResult();
@@ -554,15 +623,18 @@ export function FinLitApp({
           prev
             ? {
                 goals: prev.goals,
-                investments: prev.investments.filter((inv) => inv.id !== investmentId),
+                investments: prev.investments.filter((inv) => inv.id !== target.id),
               }
             : null,
         );
       }
+      setDeleteConfirmTarget(null);
+      setDeleteConfirmError(null);
       setPortfolioStatus("Removed investment.");
     } catch {
-      setPortfolioError("Unable to remove investment right now. Please try again.");
+      setDeleteConfirmError("Unable to remove investment right now. Please try again.");
     } finally {
+      deleteInFlightRef.current = false;
       setDeletingInvestmentId(null);
     }
   };
@@ -918,7 +990,7 @@ export function FinLitApp({
                       setPortfolioError(null);
                       setGoalModalOpen(true);
                     }}
-                    onDeleteGoal={handleDeleteGoal}
+                    onDeleteGoal={requestDeleteGoal}
                     deletingGoalId={deletingGoalId}
                     statusMessage={portfolioStatus}
                     errorMessage={portfolioError}
@@ -945,8 +1017,8 @@ export function FinLitApp({
                       setPortfolioError(null);
                       setGoalModalOpen(true);
                     }}
-                    onDeleteInvestment={handleDeleteInvestment}
-                    onDeleteGoal={handleDeleteGoal}
+                    onDeleteInvestment={requestDeleteInvestment}
+                    onDeleteGoal={requestDeleteGoal}
                     deletingInvestmentId={deletingInvestmentId}
                     deletingGoalId={deletingGoalId}
                     statusMessage={portfolioStatus}
@@ -1116,6 +1188,79 @@ export function FinLitApp({
                 className="pill-primary inline-flex h-10 items-center justify-center rounded-full px-5 text-xs font-semibold disabled:opacity-60"
               >
                 {isSigningOut ? "Signing out..." : "Sign out"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteConfirmTarget && user && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-4 py-6 backdrop-blur-sm"
+          role="presentation"
+          onClick={closeDeleteConfirmDialog}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-confirm-title"
+            aria-describedby="delete-confirm-desc"
+            className="glass-panel relative w-full max-w-md rounded-2xl p-5 sm:p-6"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id="delete-confirm-title" className="text-lg font-semibold text-white">
+              {deleteConfirmTarget.kind === "investment"
+                ? `Delete investment "${deleteConfirmTarget.name}"?`
+                : `Delete financial goal "${deleteConfirmTarget.name}"?`}
+            </h2>
+            <p id="delete-confirm-desc" className="mt-2 text-xs leading-relaxed text-zinc-300">
+              {deleteConfirmTarget.kind === "investment"
+                ? "This investment will be permanently deleted. This action cannot be undone."
+                : "This financial goal will be permanently deleted. This action cannot be undone."}
+            </p>
+            {deleteConfirmTarget.kind === "goal" && (
+              <p className="mt-2 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5 text-xs leading-relaxed text-zinc-200">
+                Investments linked to this goal will NOT be deleted. They will remain in the
+                portfolio but become unlinked from the deleted goal
+                {deleteConfirmTarget.linkedInvestmentCount
+                  ? ` (${deleteConfirmTarget.linkedInvestmentCount} currently linked)`
+                  : ""}
+                .
+              </p>
+            )}
+            {deleteConfirmError && (
+              <div
+                role="alert"
+                className="mt-3 rounded-xl border border-rose-400/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+              >
+                {deleteConfirmError}
+              </div>
+            )}
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <button
+                ref={cancelDeleteBtnRef}
+                type="button"
+                onClick={closeDeleteConfirmDialog}
+                disabled={isDeletingPortfolioItem}
+                className="pill-glass inline-flex h-10 items-center justify-center rounded-full px-4 text-xs font-medium text-zinc-200 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleConfirmDelete();
+                }}
+                disabled={isDeletingPortfolioItem}
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-full border border-rose-400/40 bg-rose-500 px-5 text-xs font-semibold text-white transition hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {isDeletingPortfolioItem ? (
+                  <>
+                    <Loader2 size={14} className="animate-spin" /> Deleting...
+                  </>
+                ) : (
+                  "Delete"
+                )}
               </button>
             </div>
           </div>

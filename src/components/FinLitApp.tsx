@@ -11,9 +11,10 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
-import { AuthModal, type AuthModalMode } from "@/components/AuthModal";
+import { AuthModal, type AuthModalMode, type AuthModalStep } from "@/components/AuthModal";
 import { CoPilot } from "@/components/CoPilot";
 import { Dashboard } from "@/components/Dashboard";
+import { FeedbackSection } from "@/components/FeedbackSection";
 import { GlobeBackdrop } from "@/components/GlobeBackdrop";
 import { type AiExplanationState, GoalImpact } from "@/components/GoalImpact";
 import {
@@ -23,6 +24,7 @@ import {
 } from "@/components/PortfolioOnboarding";
 import { askGroq } from "@/lib/ai.functions";
 import { formatAuthErrorMessage } from "@/lib/auth.errors";
+import { clearRecoverySessionFn } from "@/lib/auth.functions";
 import type { AuthenticatedUser } from "@/lib/auth.types";
 import { inr } from "@/lib/funds";
 import {
@@ -94,9 +96,11 @@ const SAMPLE_PORTFOLIO_ITEMS = sampleFundsToPortfolioItems();
 export function FinLitApp({
   initialUser = null,
   initialPortfolio = null,
+  initialRecoveryEmail = null,
 }: {
   initialUser?: AuthenticatedUser | null | undefined;
   initialPortfolio?: UserPortfolio | null | undefined;
+  initialRecoveryEmail?: string | null | undefined;
 } = {}) {
   const [view, setView] = useState<View>("dashboard");
   const [selectedSampleItem, setSelectedSampleItem] = useState<PortfolioItem>(
@@ -118,8 +122,14 @@ export function FinLitApp({
   const [investmentModalOpen, setInvestmentModalOpen] = useState(false);
   const [deletingGoalId, setDeletingGoalId] = useState<string | null>(null);
   const [deletingInvestmentId, setDeletingInvestmentId] = useState<string | null>(null);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(initialRecoveryEmail !== null);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>("signIn");
+  const [authModalStep, setAuthModalStep] = useState<AuthModalStep | undefined>(
+    initialRecoveryEmail !== null ? "forgotNewPassword" : undefined,
+  );
+  const [recoveryEmail, setRecoveryEmail] = useState<string | null>(initialRecoveryEmail);
+  const [authResetCounter, setAuthResetCounter] = useState(0);
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
   const [authBannerError, setAuthBannerError] = useState<string | null>(null);
 
@@ -132,6 +142,7 @@ export function FinLitApp({
   const fetchedForUserIdRef = useRef<string | null>(
     initialUser && initialPortfolio ? initialUser.id : null,
   );
+  const passwordRecoveryActiveRef = useRef(initialRecoveryEmail !== null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -144,6 +155,17 @@ export function FinLitApp({
   useEffect(() => {
     setUser(initialUser);
   }, [initialUser]);
+
+  useEffect(() => {
+    if (initialRecoveryEmail !== null) {
+      passwordRecoveryActiveRef.current = true;
+      setUser(null);
+      setRecoveryEmail(initialRecoveryEmail);
+      setAuthModalMode("signIn");
+      setAuthModalStep("forgotNewPassword");
+      setAuthModalOpen(true);
+    }
+  }, [initialRecoveryEmail]);
 
   useEffect(() => {
     if (initialPortfolio !== undefined && initialPortfolio !== null) {
@@ -218,12 +240,14 @@ export function FinLitApp({
       resetAiResult();
       setGoalModalOpen(false);
       setInvestmentModalOpen(false);
+      setSignOutConfirmOpen(false);
       setPortfolioStatus(null);
       setPortfolioError(null);
       setDeletingGoalId(null);
       setDeletingInvestmentId(null);
 
       if (!nextUserId) {
+        setAuthResetCounter((count) => count + 1);
         setPortfolio(null);
         setPortfolioLoading(false);
         return;
@@ -268,9 +292,10 @@ export function FinLitApp({
 
         const syncVerifiedUser = async () => {
           const callVersion = authVersion;
+          if (passwordRecoveryActiveRef.current) return;
           try {
             const { data, error } = await supabase.auth.getUser();
-            if (!active || callVersion !== authVersion) return;
+            if (!active || callVersion !== authVersion || passwordRecoveryActiveRef.current) return;
             if (error || !data.user) {
               setUser(null);
               return;
@@ -285,8 +310,21 @@ export function FinLitApp({
 
         const {
           data: { subscription },
-        } = supabase.auth.onAuthStateChange((event) => {
+        } = supabase.auth.onAuthStateChange((event, session) => {
           if (!active) return;
+          if (event === "PASSWORD_RECOVERY") {
+            authVersion += 1;
+            passwordRecoveryActiveRef.current = true;
+            setUser(null);
+            setRecoveryEmail(session?.user?.email ?? "");
+            setAuthModalMode("signIn");
+            setAuthModalStep("forgotNewPassword");
+            setAuthModalOpen(true);
+            return;
+          }
+          if (passwordRecoveryActiveRef.current) {
+            return;
+          }
           if (event === "SIGNED_OUT") {
             authVersion += 1;
             setUser(null);
@@ -317,8 +355,42 @@ export function FinLitApp({
   const openAuthModal = (mode: AuthModalMode) => {
     setAuthBannerError(null);
     setAuthModalMode(mode);
+    setAuthModalStep(undefined);
     setAuthModalOpen(true);
   };
+
+  const cleanupRecoverySession = useCallback(async () => {
+    const wasRecoveryActive = passwordRecoveryActiveRef.current;
+    passwordRecoveryActiveRef.current = false;
+
+    try {
+      await clearRecoverySessionFn();
+    } catch {
+      // Ignore RPC failures when rendered in isolated component tests without server runtime.
+    }
+
+    if (wasRecoveryActive) {
+      try {
+        if (await checkSupabaseBrowserConfigured()) {
+          const supabase = await getBrowserSupabaseClient();
+          await supabase.auth.signOut({ scope: "local" });
+        }
+      } catch {
+        // Ignore client sign-out errors during recovery cleanup.
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!signOutConfirmOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !isSigningOut) {
+        setSignOutConfirmOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [signOutConfirmOpen, isSigningOut]);
 
   const handleSignOut = async () => {
     if (isSigningOut) return;
@@ -327,6 +399,7 @@ export function FinLitApp({
     setAuthBannerError(null);
     try {
       if (!(await checkSupabaseBrowserConfigured())) {
+        setSignOutConfirmOpen(false);
         setUser(null);
         return;
       }
@@ -334,11 +407,14 @@ export function FinLitApp({
       const supabase = await getBrowserSupabaseClient();
       const { error } = await supabase.auth.signOut();
       if (error) {
+        setSignOutConfirmOpen(false);
         setAuthBannerError(formatAuthErrorMessage(error, "signOut"));
         return;
       }
+      setSignOutConfirmOpen(false);
       setUser(null);
     } catch (caughtError) {
+      setSignOutConfirmOpen(false);
       setAuthBannerError(formatAuthErrorMessage(caughtError, "signOut"));
     } finally {
       setIsSigningOut(false);
@@ -575,18 +651,18 @@ export function FinLitApp({
       <GlobeBackdrop />
 
       <div className="relative z-10 flex min-h-screen flex-col">
-        <header className="sticky top-0 z-20 border-b border-white/10 bg-black/65 backdrop-blur-xl">
-          <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-3.5 py-3 sm:px-6 sm:py-3.5">
+        <header className="sticky top-0 z-20 border-b border-white/15 bg-black/75 shadow-[0_12px_40px_rgba(0,0,0,0.45)] backdrop-blur-xl">
+          <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-3.5 py-3.5 sm:gap-4 sm:px-6 sm:py-4">
             <button
               type="button"
               onClick={() => setView("dashboard")}
-              className="inline-flex shrink-0 items-center gap-2.5 text-left text-lg font-extrabold tracking-tight text-white sm:text-2xl"
+              className="inline-flex shrink-0 items-center gap-2.5 text-left text-xl font-extrabold tracking-tight text-white transition hover:opacity-90 sm:gap-3 sm:text-[1.65rem]"
             >
               <span
                 aria-hidden="true"
-                className="grid h-8 w-8 place-items-center rounded-xl border border-white/15 bg-gradient-to-br from-violet-500/30 via-violet-500/10 to-emerald-400/20 shadow-[0_0_20px_rgba(167,139,250,0.22)]"
+                className="grid h-9 w-9 place-items-center rounded-xl border border-white/20 bg-gradient-to-br from-violet-500/35 via-violet-500/15 to-emerald-400/25 shadow-[0_0_24px_rgba(167,139,250,0.28)] sm:h-10 sm:w-10"
               >
-                <svg viewBox="0 0 24 24" className="h-4.5 w-4.5" fill="none">
+                <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none">
                   <defs>
                     <linearGradient id="finlitLogoGrad" x1="3" y1="19" x2="21" y2="5">
                       <stop offset="0%" stopColor="#a78bfa" />
@@ -624,19 +700,23 @@ export function FinLitApp({
               <span>FinLit</span>
             </button>
 
-            <nav aria-label="Workflow steps" className="hidden items-center gap-1.5 sm:flex">
+            <nav
+              aria-label="Workflow steps"
+              className="hidden items-center gap-2 rounded-full border border-white/10 bg-white/[0.03] p-1 lg:flex"
+            >
               {STEPS.map((step, index) => {
                 const isCurrent = step.id === view;
                 const isCompleted = index < activeStepIndex;
                 return (
                   <span
                     key={step.id}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
+                    aria-current={isCurrent ? "step" : undefined}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[14px] transition ${
                       isCurrent
-                        ? "bg-white text-black"
+                        ? "border-white bg-white font-semibold text-zinc-950 shadow-[0_4px_16px_rgba(255,255,255,0.22)]"
                         : isCompleted
-                          ? "border border-emerald-400/30 bg-emerald-400/10 text-emerald-300"
-                          : "border border-white/10 bg-white/[0.04] text-zinc-400"
+                          ? "border-emerald-400/35 bg-emerald-400/15 font-medium text-emerald-200"
+                          : "border-white/10 bg-white/[0.04] font-medium text-zinc-300"
                     }`}
                   >
                     <span>{step.num}.</span>
@@ -646,45 +726,43 @@ export function FinLitApp({
               })}
             </nav>
 
-            <div className="flex shrink-0 items-center gap-2">
-              <span className="hidden rounded-full border border-white/10 bg-[#181818] px-3 py-1 text-xs font-medium text-zinc-200 md:inline-flex">
+            <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
+              <span className="hidden rounded-full border border-white/10 bg-[#181818] px-3 py-1.5 text-xs font-medium text-zinc-200 xl:inline-flex">
                 SIP Co-Pilot
               </span>
               {user ? (
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 sm:gap-2.5">
                   <span
-                    className="hidden max-w-[160px] truncate rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 sm:inline-flex sm:items-center sm:gap-1"
+                    className="hidden max-w-[180px] truncate rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3 py-1.5 text-xs font-medium text-emerald-200 sm:inline-flex sm:items-center sm:gap-1.5"
                     title={user.email ?? user.fullName ?? undefined}
                   >
-                    <UserCheck size={12} className="shrink-0 text-emerald-300" />
+                    <UserCheck size={13} className="shrink-0 text-emerald-300" />
                     <span className="truncate">{user.fullName ?? user.email ?? "Signed in"}</span>
                   </span>
                   <button
                     type="button"
-                    onClick={() => {
-                      void handleSignOut();
-                    }}
+                    onClick={() => setSignOutConfirmOpen(true)}
                     disabled={isSigningOut}
-                    className="pill-glass inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[11px] font-medium sm:text-xs"
+                    className="pill-glass inline-flex h-9 items-center gap-1.5 rounded-full border-white/20 px-3.5 text-xs font-medium text-white sm:h-10 sm:px-4 sm:text-sm"
                   >
-                    <LogOut size={13} />
+                    <LogOut size={14} />
                     <span>{isSigningOut ? "Signing out..." : "Sign out"}</span>
                   </button>
                 </div>
               ) : (
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 sm:gap-2">
                   <button
                     type="button"
                     onClick={() => openAuthModal("signIn")}
-                    className="pill-glass inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[11px] font-medium sm:text-xs"
+                    className="pill-glass inline-flex h-9 items-center gap-1.5 rounded-full border-white/20 px-3 text-xs font-medium text-white sm:h-10 sm:px-4 sm:text-sm"
                   >
-                    <LogIn size={13} />
+                    <LogIn size={14} />
                     <span>Sign in</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => openAuthModal("signUp")}
-                    className="pill-primary hidden h-8 items-center rounded-full px-3 text-xs font-semibold sm:inline-flex"
+                    className="pill-primary inline-flex h-9 items-center rounded-full px-3 text-xs font-semibold shadow-[0_4px_18px_rgba(255,255,255,0.16)] sm:h-10 sm:px-5 sm:text-sm"
                   >
                     Create account
                   </button>
@@ -695,7 +773,7 @@ export function FinLitApp({
 
           <nav
             aria-label="Mobile workflow steps"
-            className="mx-auto grid max-w-5xl grid-cols-4 gap-1 border-t border-white/5 px-3 py-2 sm:hidden"
+            className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-1 border-t border-white/10 px-3 py-2.5 sm:grid sm:grid-cols-4 sm:gap-2 sm:px-6 lg:hidden"
           >
             {STEPS.map((step, index) => {
               const isCurrent = step.id === view;
@@ -703,16 +781,17 @@ export function FinLitApp({
               return (
                 <span
                   key={step.id}
-                  className={`inline-flex items-center justify-center gap-1 truncate rounded-full px-1.5 py-1 text-[10px] font-medium transition ${
+                  aria-current={isCurrent ? "step" : undefined}
+                  className={`inline-flex shrink-0 items-center justify-center gap-1 rounded-full border px-2 py-1.5 text-[11.5px] whitespace-nowrap transition sm:px-3 sm:text-xs ${
                     isCurrent
-                      ? "bg-white text-black"
+                      ? "border-white bg-white font-semibold text-zinc-950 shadow-[0_2px_10px_rgba(255,255,255,0.2)]"
                       : isCompleted
-                        ? "border border-emerald-400/30 bg-emerald-400/10 text-emerald-300"
-                        : "border border-white/10 bg-white/[0.04] text-zinc-400"
+                        ? "border-emerald-400/35 bg-emerald-400/15 font-medium text-emerald-200"
+                        : "border-white/10 bg-white/[0.04] font-medium text-zinc-300"
                   }`}
                 >
                   <span>{step.num}.</span>
-                  <span className="truncate">{step.label}</span>
+                  <span>{step.label}</span>
                 </span>
               );
             })}
@@ -738,7 +817,7 @@ export function FinLitApp({
             (user ? (
               <div className="mb-5 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-2.5 text-xs">
                 <div className="flex flex-wrap items-center gap-2 text-zinc-300">
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
                     <ShieldCheck size={12} />
                     {user.emailConfirmed ? "Verified account" : "Email unverified"}
                   </span>
@@ -755,9 +834,7 @@ export function FinLitApp({
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    void handleSignOut();
-                  }}
+                  onClick={() => setSignOutConfirmOpen(true)}
                   disabled={isSigningOut}
                   className="text-xs font-medium text-violet-300 hover:text-violet-200"
                 >
@@ -945,6 +1022,10 @@ export function FinLitApp({
             )}
           </div>
         </main>
+
+        <footer className="mx-auto w-full max-w-5xl px-3.5 pt-2 pb-10 sm:px-6 sm:pb-12">
+          <FeedbackSection />
+        </footer>
       </div>
 
       {user && (
@@ -967,12 +1048,77 @@ export function FinLitApp({
       <AuthModal
         isOpen={authModalOpen}
         initialMode={authModalMode}
-        onClose={() => setAuthModalOpen(false)}
+        initialStep={authModalStep}
+        initialRecoveryEmail={recoveryEmail}
+        resetKey={authResetCounter}
+        onClose={() => {
+          setAuthModalOpen(false);
+          setAuthModalStep(undefined);
+          setRecoveryEmail(null);
+        }}
+        onCompleteRecovery={cleanupRecoverySession}
+        onCancelRecovery={async () => {
+          await cleanupRecoverySession();
+          setAuthModalStep(undefined);
+          setRecoveryEmail(null);
+        }}
         onAuthenticated={(signedInUser) => {
+          passwordRecoveryActiveRef.current = false;
+          setRecoveryEmail(null);
+          setAuthModalStep(undefined);
           setUser(signedInUser);
           setAuthBannerError(null);
         }}
       />
+
+      {signOutConfirmOpen && user && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-4 py-6 backdrop-blur-sm"
+          role="presentation"
+          onClick={() => {
+            if (!isSigningOut) {
+              setSignOutConfirmOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="sign-out-dialog-title"
+            aria-describedby="sign-out-dialog-desc"
+            className="glass-panel relative w-full max-w-sm rounded-2xl p-5 sm:p-6"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id="sign-out-dialog-title" className="text-lg font-semibold text-white">
+              Are you sure you want to sign out?
+            </h2>
+            <p id="sign-out-dialog-desc" className="mt-2 text-xs leading-relaxed text-zinc-300">
+              Signing out ends your current session and returns you to guest mode with the sample
+              dashboard.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setSignOutConfirmOpen(false)}
+                disabled={isSigningOut}
+                className="pill-glass inline-flex h-10 items-center justify-center rounded-full px-4 text-xs font-medium text-zinc-200 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleSignOut();
+                }}
+                disabled={isSigningOut}
+                className="pill-primary inline-flex h-10 items-center justify-center rounded-full px-5 text-xs font-semibold disabled:opacity-60"
+              >
+                {isSigningOut ? "Signing out..." : "Sign out"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1061,7 +1207,7 @@ function Resolution({
           />
         </div>
 
-        <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-3 sm:text-[11px]">
+        <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-3">
           <div className="flex items-center justify-between sm:block">
             <span className="inline-flex items-center gap-1.5 text-zinc-400">
               <span className="h-2 w-2 rounded-full bg-sky-400" /> Starting

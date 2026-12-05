@@ -4,3 +4,8 @@ export type AuthenticatedUser = {
   emailConfirmed: boolean;
   fullName: string | null;
 };
+
+export type AuthSessionState = {
+  user: AuthenticatedUser | null;
+  recoveryEmail: string | null;
+};

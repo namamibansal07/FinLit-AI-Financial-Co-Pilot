@@ -256,7 +256,7 @@ export function Dashboard({
               )}
               <div className="pointer-events-none absolute inset-0 grid place-items-center text-center">
                 <div>
-                  <p className="text-[10px] uppercase tracking-wider text-zinc-400">Total</p>
+                  <p className="text-[11px] uppercase tracking-wider text-zinc-400">Total</p>
                   <p className="text-sm font-bold text-white">{lakh(totalCurrent)}</p>
                 </div>
               </div>
@@ -284,7 +284,7 @@ export function Dashboard({
               <h2 className="text-sm font-semibold text-white">Invested vs. Gains</h2>
               <p className="text-xs text-zinc-400">Principal and compounding profit per fund</p>
             </div>
-            <div className="flex items-center gap-3 text-[11px] text-zinc-300">
+            <div className="flex items-center gap-3 text-xs text-zinc-300">
               <span className="flex items-center gap-1.5">
                 <span className="h-2 w-2 rounded-full bg-violet-400" /> Invested
               </span>
@@ -305,13 +305,13 @@ export function Dashboard({
                   dataKey="name"
                   interval={0}
                   tickFormatter={(v) => String(v).split(" ")[0] ?? String(v)}
-                  tick={{ fill: "#a1a1aa", fontSize: 11 }}
+                  tick={{ fill: "#a1a1aa", fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                 />
                 <YAxis
                   tickFormatter={formatCompactInr}
-                  tick={{ fill: "#a1a1aa", fontSize: 11 }}
+                  tick={{ fill: "#a1a1aa", fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                 />
@@ -370,7 +370,7 @@ export function Dashboard({
                           <p className="truncate text-sm font-semibold text-white">
                             {f.name.replace(" Direct - Growth", "").replace(" - Growth", "")}
                           </p>
-                          <span className="hidden rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-zinc-300 md:inline-block">
+                          <span className="hidden rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-xs text-zinc-300 md:inline-block">
                             {f.risk}
                           </span>
                         </div>
@@ -392,7 +392,7 @@ export function Dashboard({
                           style={{ width: `${goalPct}%`, backgroundColor: color }}
                         />
                       </div>
-                      <span className="shrink-0 text-[10px] text-zinc-400">
+                      <span className="shrink-0 text-[11.5px] text-zinc-400 sm:text-xs">
                         {hasTarget
                           ? `${goalPct}% · ${f.goal.name} (${lakh(f.goal.target)})`
                           : "No linked goal"}
@@ -474,7 +474,7 @@ export function Dashboard({
                     <p className="mt-0.5 text-xs text-zinc-300">
                       Target <b className="text-white">{inr(goal.targetCorpus)}</b>
                     </p>
-                    <p className="mt-0.5 text-[11px] text-zinc-400">
+                    <p className="mt-0.5 text-xs text-zinc-400">
                       Horizon: {formatDurationLabel(goal.durationMonths)}
                     </p>
                   </div>

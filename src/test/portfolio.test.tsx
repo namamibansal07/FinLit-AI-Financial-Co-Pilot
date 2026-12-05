@@ -779,9 +779,59 @@ describe("FinLit Phase 2 Stage 1 personal portfolio & onboarding", () => {
       Vary: "Cookie",
     });
 
+    const recoveryOnlyResult = await routeHeadersFn!({
+      loaderData: {
+        initialUser: null,
+        initialPortfolio: null,
+        initialRecoveryEmail: "rec@finlit.example",
+      },
+    } as unknown as HeadersContext);
+    expect(recoveryOnlyResult).toEqual({
+      "Cache-Control": "private, no-store",
+      Vary: "Cookie",
+    });
+
     const guestRouteResult = await routeHeadersFn!({
-      loaderData: { initialUser: null, initialPortfolio: null },
+      loaderData: { initialUser: null, initialPortfolio: null, initialRecoveryEmail: null },
     } as unknown as HeadersContext);
     expect(guestRouteResult).toEqual({ Vary: "Cookie" });
+  });
+
+  it("keeps personal portfolio intact when sign-out is cancelled and clears on confirmation", async () => {
+    mockSignedInBrowserUser(VERIFIED_USER);
+    const goal = makeGoal();
+    const inv = makeInvestment({ goalId: goal.id, fundName: "Confirmed Signout Fund" });
+
+    render(
+      <FinLitApp
+        initialUser={VERIFIED_USER}
+        initialPortfolio={{ goals: [goal], investments: [inv] }}
+      />,
+    );
+
+    await waitFor(() => expect(supabaseAuthGetUserMock).toHaveBeenCalledTimes(1));
+    expect(
+      screen.getByRole("button", { name: /Pause SIP for Confirmed Signout Fund/i }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    const confirmDialog = screen.getByRole("dialog");
+    expect(
+      within(confirmDialog).getByRole("heading", { name: "Are you sure you want to sign out?" }),
+    ).toBeInTheDocument();
+    expect(within(confirmDialog).getByText(/returns you to guest mode/i)).toBeInTheDocument();
+
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "Cancel" }));
+    expect(supabaseSignOutMock).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: /Pause SIP for Confirmed Signout Fund/i }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Sign out" }));
+
+    await waitFor(() => expect(supabaseSignOutMock).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/Guest demo/i)).toBeInTheDocument();
+    expect(screen.queryByText("Confirmed Signout Fund")).not.toBeInTheDocument();
   });
 });

@@ -78,7 +78,7 @@ function GoalRing({ pct, isMet }: { pct: number; isMet: boolean }) {
       </svg>
       <div className="absolute text-center">
         <p className="text-base font-bold text-white">{Math.round(pct)}%</p>
-        <p className="text-[10px] text-zinc-400">of goal</p>
+        <p className="text-[11px] text-zinc-400">of goal</p>
       </div>
     </div>
   );
@@ -199,7 +199,7 @@ export function GoalImpact({
               <p className={`mt-1 text-sm font-bold ${activeGoalDisplay.className}`}>
                 {activeGoalDisplay.text}
               </p>
-              <p className="mt-1 flex items-center gap-1 text-[11px] text-zinc-400">
+              <p className="mt-1 flex items-center gap-1 text-xs text-zinc-400">
                 <Clock3 size={12} /> {durationYears}-yr ({durationMonths}-mo){" "}
                 {item.source === "personal" && item.goal.isLinked ? "goal horizon" : "assumption"}
               </p>
@@ -273,7 +273,7 @@ export function GoalImpact({
               target
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-300">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
             <span className="flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-full bg-emerald-400" /> Continue
             </span>
@@ -313,13 +313,13 @@ export function GoalImpact({
               <XAxis
                 dataKey="label"
                 interval="preserveStartEnd"
-                tick={{ fill: "#a1a1aa", fontSize: 11 }}
+                tick={{ fill: "#a1a1aa", fontSize: 12 }}
                 axisLine={false}
                 tickLine={false}
               />
               <YAxis
                 tickFormatter={formatCompactInr}
-                tick={{ fill: "#a1a1aa", fontSize: 11 }}
+                tick={{ fill: "#a1a1aa", fontSize: 12 }}
                 axisLine={false}
                 tickLine={false}
               />
@@ -386,13 +386,13 @@ export function GoalImpact({
                 />
                 <XAxis
                   dataKey="label"
-                  tick={{ fill: "#d4d4d8", fontSize: 12 }}
+                  tick={{ fill: "#d4d4d8", fontSize: 13 }}
                   axisLine={false}
                   tickLine={false}
                 />
                 <YAxis
                   tickFormatter={formatCompactInr}
-                  tick={{ fill: "#a1a1aa", fontSize: 11 }}
+                  tick={{ fill: "#a1a1aa", fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                 />
@@ -553,7 +553,7 @@ export function GoalImpact({
             maxLength={MAX_CUSTOM_AI_QUESTION_LENGTH}
             placeholder="Optional: ask a short question (e.g. Why is pause costlier than skip?)"
             aria-label="Ask AI Co-Pilot a question"
-            className="h-10 flex-1 rounded-full border border-white/10 bg-white/[0.04] px-4 text-xs text-white placeholder:text-zinc-500 focus:border-violet-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+            className="h-10 flex-1 rounded-full border border-white/10 bg-white/[0.04] px-4 text-sm text-white placeholder:text-zinc-500 focus:border-violet-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
           />
           <button
             type="submit"
@@ -577,7 +577,7 @@ export function GoalImpact({
         {aiState.status === "success" && aiState.text && (
           <div className="mt-3 rounded-xl border border-violet-400/25 bg-violet-500/10 p-4 text-sm leading-relaxed text-zinc-100">
             <p>{aiState.text}</p>
-            <p className="mt-2 text-[11px] text-zinc-400">
+            <p className="mt-2 text-xs text-zinc-400">
               Educational explanation only · Based strictly on FinLit&apos;s SIP calculations.
             </p>
           </div>

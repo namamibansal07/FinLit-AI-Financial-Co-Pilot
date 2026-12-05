@@ -2,10 +2,10 @@
  * Maps Supabase Auth errors into clear, safe user-facing messages without exposing
  * tokens or raw internal diagnostics.
  */
-export function formatAuthErrorMessage(
-  error: unknown,
-  context: "signIn" | "signUp" | "signOut" | "resend",
-): string {
+export type AuthErrorContext =
+  "signIn" | "signUp" | "signOut" | "resend" | "recoveryRequest" | "updatePassword";
+
+export function formatAuthErrorMessage(error: unknown, context: AuthErrorContext): string {
   if (error == null) {
     return "Authentication request failed. Please try again.";
   }
@@ -57,6 +57,33 @@ export function formatAuthErrorMessage(
   }
 
   if (
+    lowerCode === "otp_expired" ||
+    lowerMsg.includes("otp expired") ||
+    lowerMsg.includes("token has expired") ||
+    lowerMsg.includes("expired")
+  ) {
+    return "This recovery or verification link has expired. Please request a new one.";
+  }
+
+  if (
+    lowerCode === "otp_disabled" ||
+    lowerCode === "flow_state_not_found" ||
+    lowerMsg.includes("invalid otp") ||
+    lowerMsg.includes("token is invalid") ||
+    lowerMsg.includes("invalid token")
+  ) {
+    return "This verification link is invalid or has already been used. Please request a new one.";
+  }
+
+  if (
+    lowerCode === "same_password" ||
+    lowerMsg.includes("different from the old password") ||
+    lowerMsg.includes("same password")
+  ) {
+    return "Please choose a new password that is different from your current password.";
+  }
+
+  if (
     lowerCode === "weak_password" ||
     (lowerMsg.includes("password") &&
       (lowerMsg.includes("weak") ||
@@ -87,6 +114,12 @@ export function formatAuthErrorMessage(
   }
   if (context === "resend") {
     return "Unable to resend verification email right now. Please try again shortly.";
+  }
+  if (context === "recoveryRequest") {
+    return "Unable to send a recovery email right now. Please try again shortly.";
+  }
+  if (context === "updatePassword") {
+    return "Could not update your password right now. Please try again.";
   }
 
   return "Authentication could not be completed right now. Please try again.";

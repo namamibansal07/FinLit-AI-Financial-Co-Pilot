@@ -42,11 +42,58 @@ function readServerSupabaseEnv(): { url: string; publishableKey: string } {
   return { url, publishableKey };
 }
 
-function isHttpsRequest(): boolean {
+export const RECOVERY_COOKIE_NAME = "finlit_recovery_uid";
+
+export function isHttpsRequest(): boolean {
   try {
     return getRequestProtocol({ xForwardedProto: true }) === "https";
   } catch {
     return typeof process !== "undefined" && process.env["NODE_ENV"] === "production";
+  }
+}
+
+export function readRecoveryCookieUserId(): string | null {
+  try {
+    const cookies = getCookies();
+    const raw = cookies[RECOVERY_COOKIE_NAME];
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildRecoverySetCookieHeader(userId: string | null, isHttps: boolean): string {
+  const parts =
+    userId && userId.trim().length > 0
+      ? [
+          `${RECOVERY_COOKIE_NAME}=${encodeURIComponent(userId.trim())}`,
+          "Path=/",
+          "Max-Age=900",
+          "HttpOnly",
+          "SameSite=Lax",
+        ]
+      : [`${RECOVERY_COOKIE_NAME}=`, "Path=/", "Max-Age=0", "HttpOnly", "SameSite=Lax"];
+
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export function clearRecoveryCookie(): void {
+  try {
+    setCookie(
+      RECOVERY_COOKIE_NAME,
+      "",
+      toCookieSerializeOptions(
+        { path: "/", httpOnly: true, sameSite: "lax", maxAge: 0 },
+        isHttpsRequest(),
+      ),
+    );
+  } catch {
+    // Ignore outside server request context.
   }
 }
 

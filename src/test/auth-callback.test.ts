@@ -5,12 +5,14 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   type AuthCallbackClient,
+  clearRecoverySessionOnServer,
+  getAuthSessionState,
   getAuthenticatedUser,
   handleAuthCallbackGet,
   parseEmailOtpType,
   sanitizeNextRedirectPath,
 } from "@/lib/auth.server";
-import { toCookieSerializeOptions } from "@/lib/supabase.server";
+import { RECOVERY_COOKIE_NAME, toCookieSerializeOptions } from "@/lib/supabase.server";
 import { routeTree } from "@/routeTree.gen";
 
 describe("supabase.server cookie options", () => {
@@ -79,6 +81,48 @@ describe("getAuthenticatedUser", () => {
     } as unknown as SupabaseClient;
 
     await expect(getAuthenticatedUser(fakeErrorClient)).resolves.toBeNull();
+  });
+
+  it("recognizes bound recovery sessions without leaking user access or unrelated accounts", async () => {
+    const recoveryUserClient = {
+      auth: {
+        getUser: vi.fn(async () => ({
+          data: {
+            user: {
+              id: "user_rec_1",
+              email: "rec@finlit.example",
+              email_confirmed_at: "2026-12-05T06:00:00Z",
+              user_metadata: { full_name: "Rec User" },
+            },
+          },
+          error: null,
+        })),
+        signOut: vi.fn(async () => ({ error: null })),
+      },
+    } as unknown as SupabaseClient;
+
+    await expect(getAuthSessionState(recoveryUserClient, "user_rec_1")).resolves.toEqual({
+      user: null,
+      recoveryEmail: "rec@finlit.example",
+    });
+
+    // Different user's recovery cookie must not hijack another user's session.
+    await expect(getAuthSessionState(recoveryUserClient, "other_user_id")).resolves.toEqual({
+      user: {
+        id: "user_rec_1",
+        email: "rec@finlit.example",
+        emailConfirmed: true,
+        fullName: "Rec User",
+      },
+      recoveryEmail: null,
+    });
+
+    // clearRecoverySessionOnServer signs out ONLY when recoveryCookieUserId matches user.id.
+    await clearRecoverySessionOnServer(recoveryUserClient, "other_user_id");
+    expect(recoveryUserClient.auth.signOut).not.toHaveBeenCalled();
+
+    await clearRecoverySessionOnServer(recoveryUserClient, "user_rec_1");
+    expect(recoveryUserClient.auth.signOut).toHaveBeenCalledWith({ scope: "local" });
   });
 });
 
@@ -163,6 +207,67 @@ describe("/auth/callback verification and redirect safety", () => {
       "https://finlit-blond.vercel.app/?auth=verification_failed",
     );
     expect(failedRes.headers.get("Location")).not.toContain("secret");
+  });
+
+  it("sets HttpOnly recovery cookie for PKCE and OTP recovery links and clears on failure", async () => {
+    const pkceRecoveryClient: AuthCallbackClient = {
+      auth: {
+        exchangeCodeForSession: vi.fn(async () => ({
+          data: { user: { id: "u_rec_pkce" }, redirectType: "recovery" },
+          error: null,
+        })),
+        verifyOtp: vi.fn(async () => ({ error: null })),
+      },
+    };
+
+    const pkceRes = await handleAuthCallbackGet(
+      new Request("https://finlit-blond.vercel.app/auth/callback?code=pkce_rec_1&next=/"),
+      () => pkceRecoveryClient,
+    );
+    expect(pkceRes.status).toBe(302);
+    expect(pkceRes.headers.get("Location")).toBe("https://finlit-blond.vercel.app/");
+    const pkceSetCookie = pkceRes.headers.get("Set-Cookie") ?? "";
+    expect(pkceSetCookie).toContain(`${RECOVERY_COOKIE_NAME}=u_rec_pkce`);
+    expect(pkceSetCookie).toContain("HttpOnly");
+    expect(pkceSetCookie).toContain("SameSite=Lax");
+    expect(pkceSetCookie).toContain("Secure");
+
+    const otpRecoveryClient: AuthCallbackClient = {
+      auth: {
+        exchangeCodeForSession: vi.fn(async () => ({ error: null })),
+        verifyOtp: vi.fn(async () => ({
+          data: { user: { id: "u_rec_otp" } },
+          error: null,
+        })),
+      },
+    };
+
+    const otpRes = await handleAuthCallbackGet(
+      new Request("https://finlit-blond.vercel.app/auth/callback?token_hash=tok_rec&type=recovery"),
+      () => otpRecoveryClient,
+    );
+    expect(otpRes.status).toBe(302);
+    expect(otpRes.headers.get("Location")).toBe("https://finlit-blond.vercel.app/");
+    expect(otpRes.headers.get("Set-Cookie")).toContain(`${RECOVERY_COOKIE_NAME}=u_rec_otp`);
+
+    const expiredRecoveryClient: AuthCallbackClient = {
+      auth: {
+        exchangeCodeForSession: vi.fn(async () => ({ error: null })),
+        verifyOtp: vi.fn(async () => ({ error: { message: "Token has expired" } })),
+      },
+    };
+
+    const expiredRes = await handleAuthCallbackGet(
+      new Request(
+        "https://finlit-blond.vercel.app/auth/callback?token_hash=expired_tok&type=recovery",
+      ),
+      () => expiredRecoveryClient,
+    );
+    expect(expiredRes.status).toBe(302);
+    expect(expiredRes.headers.get("Location")).toBe(
+      "https://finlit-blond.vercel.app/?auth=verification_failed",
+    );
+    expect(expiredRes.headers.get("Set-Cookie")).toContain("Max-Age=0");
   });
 
   it("includes /auth/callback in the generated route tree", () => {

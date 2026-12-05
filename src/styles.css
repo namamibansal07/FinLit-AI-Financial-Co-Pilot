@@ -45,6 +45,12 @@
 
 :root {
   --radius: 0.75rem;
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.45;
+  --text-sm: 0.9375rem;
+  --text-sm--line-height: 1.5;
+  --text-base: 1.0625rem;
+  --text-base--line-height: 1.55;
   --ink: #ffffff;
   --ink-muted: #d4d4d8;
   --panel: #181818;
@@ -117,6 +123,12 @@
   }
 }
 
+/* Preserve exact heading and section-title sizing when body typography tokens are scaled */
+:is(h1, h2, h3, h4, h5, h6).text-sm {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
 /* Full-viewport looping globe video stage */
 .finlit-bg-stage {
   position: fixed;
@@ -167,7 +179,12 @@
   inset: 0;
   background:
     radial-gradient(circle at 50% 25%, rgba(124, 58, 237, 0.14), transparent 58%),
-    linear-gradient(180deg, rgba(5, 5, 10, 0.56) 0%, rgba(5, 5, 10, 0.78) 65%, rgba(3, 3, 7, 0.9) 100%);
+    linear-gradient(
+      180deg,
+      rgba(5, 5, 10, 0.56) 0%,
+      rgba(5, 5, 10, 0.78) 65%,
+      rgba(3, 3, 7, 0.9) 100%
+    );
 }
 
 .glass-panel {

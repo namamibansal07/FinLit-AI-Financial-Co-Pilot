@@ -158,7 +158,7 @@ export function PortfolioEmptyState({
                     <p className="mt-1 text-xs text-zinc-300">
                       Target <b className="text-white">{inr(goal.targetCorpus)}</b>
                     </p>
-                    <p className="mt-0.5 text-[11px] text-zinc-400">
+                    <p className="mt-0.5 text-xs text-zinc-400">
                       Horizon: {formatDurationLabel(goal.durationMonths)}
                     </p>
                   </div>
@@ -348,7 +348,7 @@ export function GoalFormModal({ open, onClose, onCreateGoal }: GoalFormModalProp
                 key={preset.months}
                 type="button"
                 onClick={() => setDurationMonths(preset.months)}
-                className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
+                className={`rounded-full border px-2.5 py-1 text-xs transition ${
                   durationMonths === preset.months
                     ? "border-violet-400 bg-violet-500/20 text-violet-200"
                     : "border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10"
@@ -614,7 +614,7 @@ export function InvestmentFormModal({
                       handleClose();
                       onSwitchToCreateGoal();
                     }}
-                    className="text-[11px] font-medium text-violet-300 hover:text-violet-200"
+                    className="text-xs font-medium text-violet-300 hover:text-violet-200"
                   >
                     + New goal
                   </button>

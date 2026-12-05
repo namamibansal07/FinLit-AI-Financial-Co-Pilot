@@ -35,10 +35,12 @@ import {
   getUserPortfolioFn,
 } from "@/lib/portfolio.functions";
 import {
+  type CombinedGoalContext,
   type CreateFinancialGoalInput,
   type CreateInvestmentInput,
   type PortfolioItem,
   type UserPortfolio,
+  buildCombinedGoalContext,
   sampleFundsToPortfolioItems,
   userPortfolioToItems,
 } from "@/lib/portfolio.types";
@@ -640,13 +642,26 @@ export function FinLitApp({
   };
 
   const effectiveItem = activeItem ?? SAMPLE_PORTFOLIO_ITEMS[0]!;
-  const effectiveDurationMonths = effectiveItem.goal.durationMonths;
-  const simulationInput: SipSimulationInput = {
-    currentValue: effectiveItem.currentValue,
-    monthlySip: effectiveItem.monthlySip,
-    durationMonths: effectiveDurationMonths,
-    targetCorpus: effectiveItem.goal.isLinked ? effectiveItem.goal.target : 0,
-  };
+  const combinedGoalContext = useMemo(
+    () => buildCombinedGoalContext(portfolio, activeItem),
+    [portfolio, activeItem],
+  );
+  const effectiveDurationMonths =
+    combinedGoalContext?.durationMonths ?? effectiveItem.goal.durationMonths;
+  const simulationInput: SipSimulationInput = combinedGoalContext
+    ? {
+        currentValue: combinedGoalContext.combinedCurrentValue,
+        monthlySip: combinedGoalContext.selectedMonthlySip,
+        siblingMonthlySip: combinedGoalContext.siblingMonthlySip,
+        durationMonths: combinedGoalContext.durationMonths,
+        targetCorpus: combinedGoalContext.targetCorpus,
+      }
+    : {
+        currentValue: effectiveItem.currentValue,
+        monthlySip: effectiveItem.monthlySip,
+        durationMonths: effectiveDurationMonths,
+        targetCorpus: effectiveItem.goal.isLinked ? effectiveItem.goal.target : 0,
+      };
   const scenarioResults = compareScenariosForRate(simulationInput, selectedRate);
   const allRateResults = compareAllScenarios(simulationInput, DEFAULT_RETURN_RATES);
   const activeDecision: SipScenarioId = selectedDecision ?? "continue";
@@ -1061,6 +1076,7 @@ export function FinLitApp({
             {view === "impact" && (!user || activeItem !== null) && (
               <GoalImpact
                 fund={effectiveItem}
+                goalContext={combinedGoalContext}
                 selectedDecision={activeDecision}
                 selectedRate={selectedRate}
                 durationMonths={effectiveDurationMonths}
@@ -1087,6 +1103,7 @@ export function FinLitApp({
             {view === "confirmation" && (!user || activeItem !== null) && (
               <Resolution
                 fund={effectiveItem}
+                goalContext={combinedGoalContext}
                 decision={activeDecision}
                 stepAmt={stepAmt}
                 selectedResult={scenarioResults[activeDecision]}
@@ -1272,6 +1289,7 @@ export function FinLitApp({
 
 function Resolution({
   fund,
+  goalContext = null,
   decision,
   stepAmt,
   selectedResult,
@@ -1279,14 +1297,16 @@ function Resolution({
   onReset,
 }: {
   fund: PortfolioItem;
+  goalContext?: CombinedGoalContext | null | undefined;
   decision: SipScenarioId;
   stepAmt: number;
   selectedResult: SipScenarioResult;
   onBack: () => void;
   onReset: () => void;
 }) {
+  const isCombinedGoal = Boolean(goalContext && goalContext.linkedInvestmentCount > 1);
   const originalSip = fund.monthlySip;
-  const currentValue = fund.currentValue;
+  const currentValue = isCombinedGoal ? goalContext!.combinedCurrentValue : fund.currentValue;
   const totalCorpus = Math.max(1, selectedResult.projectedCorpus);
   const startPct = selectedResult.projectedCorpus > 0 ? (currentValue / totalCorpus) * 100 : 0;
   const contribPct =
@@ -1326,6 +1346,12 @@ function Resolution({
       <p className="mt-2 text-xs text-zinc-300 sm:text-sm">
         {fund.name} · {fund.goal.isLinked ? `${fund.goal.name} goal` : "No linked goal"}
       </p>
+      {isCombinedGoal && (
+        <p className="mt-2 rounded-xl border border-violet-400/25 bg-violet-500/10 px-3.5 py-2 text-xs text-violet-100">
+          Combined goal projection ({goalContext!.linkedInvestmentCount} linked investments): other
+          linked SIPs continue at {inr(goalContext!.siblingMonthlySip)}/mo.
+        </p>
+      )}
 
       {/* Corpus Breakdown Infographic */}
       <div className="mt-6 w-full rounded-xl border border-white/10 bg-white/[0.03] p-4 text-left">

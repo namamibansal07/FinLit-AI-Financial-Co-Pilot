@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { FUNDS, type Fund, num } from "@/lib/funds";
 import { ILLUSTRATIVE_DURATION_MONTHS } from "@/lib/sip-charts";
+import { buildCombinedGoalSimulationInput } from "@/lib/sip-engine";
 
 export const DEFAULT_UNLINKED_HORIZON_MONTHS = ILLUSTRATIVE_DURATION_MONTHS;
 export const MAX_MONETARY_AMOUNT = 9_999_999_999_999.99;
@@ -304,4 +305,141 @@ export function formatDurationLabel(durationMonths: number): string {
     return `${years} year${years === 1 ? "" : "s"} (${durationMonths} months)`;
   }
   return `${durationMonths} months`;
+}
+
+export type GoalPortfolioSummary = {
+  goal: FinancialGoal;
+  linkedInvestmentIds: string[];
+  linkedInvestmentCount: number;
+  combinedCurrentValue: number;
+  combinedInvestedAmount: number;
+  combinedMonthlySip: number;
+  progressPercentage: number;
+};
+
+/**
+ * Aggregates personal investments by linked `goalId` without double-counting
+ * and without including unlinked investments.
+ */
+export function summarizePortfolioGoals(portfolio: UserPortfolio): GoalPortfolioSummary[] {
+  const byGoalId = new Map<
+    string,
+    {
+      ids: string[];
+      currentValue: number;
+      investedAmount: number;
+      monthlySip: number;
+    }
+  >();
+  const seenInvestmentIds = new Set<string>();
+
+  for (const investment of portfolio.investments) {
+    if (seenInvestmentIds.has(investment.id)) continue;
+    seenInvestmentIds.add(investment.id);
+    if (!investment.goalId) continue;
+
+    const existing = byGoalId.get(investment.goalId) ?? {
+      ids: [],
+      currentValue: 0,
+      investedAmount: 0,
+      monthlySip: 0,
+    };
+    existing.ids.push(investment.id);
+    existing.currentValue += investment.currentValue;
+    existing.investedAmount += investment.investedAmount;
+    existing.monthlySip += investment.monthlySip;
+    byGoalId.set(investment.goalId, existing);
+  }
+
+  return portfolio.goals.map((goal) => {
+    const agg = byGoalId.get(goal.id);
+    const linkedInvestmentCount = agg?.ids.length ?? 0;
+    const combinedCurrentValue = agg?.currentValue ?? 0;
+    const progressPercentage =
+      linkedInvestmentCount > 0 && goal.targetCorpus > 0
+        ? Math.min(100, Math.round((combinedCurrentValue / goal.targetCorpus) * 100))
+        : 0;
+
+    return {
+      goal,
+      linkedInvestmentIds: agg?.ids ?? [],
+      linkedInvestmentCount,
+      combinedCurrentValue,
+      combinedInvestedAmount: agg?.investedAmount ?? 0,
+      combinedMonthlySip: agg?.monthlySip ?? 0,
+      progressPercentage,
+    };
+  });
+}
+
+export type CombinedGoalContext = {
+  goalId: string;
+  goalName: string;
+  targetCorpus: number;
+  durationMonths: number;
+  linkedInvestmentCount: number;
+  combinedCurrentValue: number;
+  combinedMonthlySip: number;
+  siblingMonthlySip: number;
+  selectedInvestmentId: string;
+  selectedFundName: string;
+  selectedCurrentValue: number;
+  selectedMonthlySip: number;
+};
+
+/**
+ * Builds combined goal context for a selected personal investment linked to a financial goal.
+ * Returns `null` for sample items or unlinked personal investments.
+ */
+export function buildCombinedGoalContext(
+  portfolio: UserPortfolio | null | undefined,
+  selectedItem: PortfolioItem | null | undefined,
+): CombinedGoalContext | null {
+  if (
+    !portfolio ||
+    !selectedItem ||
+    selectedItem.source !== "personal" ||
+    !selectedItem.goal.isLinked ||
+    !selectedItem.goal.id
+  ) {
+    return null;
+  }
+
+  const goal = portfolio.goals.find((candidate) => candidate.id === selectedItem.goal.id);
+  if (!goal) {
+    return null;
+  }
+
+  const linkedInvestments = portfolio.investments.filter(
+    (investment) => investment.goalId === goal.id,
+  );
+  if (!linkedInvestments.some((investment) => investment.id === selectedItem.id)) {
+    return null;
+  }
+
+  const setup = buildCombinedGoalSimulationInput({
+    investments: linkedInvestments.map((investment) => ({
+      id: investment.id,
+      currentValue: investment.currentValue,
+      monthlySip: investment.monthlySip,
+    })),
+    selectedInvestmentId: selectedItem.id,
+    durationMonths: goal.durationMonths,
+    targetCorpus: goal.targetCorpus,
+  });
+
+  return {
+    goalId: goal.id,
+    goalName: goal.name,
+    targetCorpus: goal.targetCorpus,
+    durationMonths: goal.durationMonths,
+    linkedInvestmentCount: linkedInvestments.length,
+    combinedCurrentValue: setup.combinedCurrentValue,
+    combinedMonthlySip: setup.combinedMonthlySip,
+    siblingMonthlySip: setup.siblingMonthlySip,
+    selectedInvestmentId: selectedItem.id,
+    selectedFundName: selectedItem.name,
+    selectedCurrentValue: selectedItem.currentValue,
+    selectedMonthlySip: selectedItem.monthlySip,
+  };
 }

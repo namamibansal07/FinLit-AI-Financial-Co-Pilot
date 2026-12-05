@@ -8,6 +8,7 @@ import {
   formatDurationLabel,
   formatReturnPercentageLabel,
   sampleFundsToPortfolioItems,
+  summarizePortfolioGoals,
 } from "@/lib/portfolio.types";
 import { DARK_BAR_TOOLTIP_CURSOR, DARK_TOOLTIP_STYLE, formatCompactInr } from "@/lib/sip-charts";
 
@@ -462,21 +463,76 @@ export function Dashboard({
             )}
           </div>
           <ul className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {goals.map((goal) => {
+            {summarizePortfolioGoals({
+              goals: [...goals],
+              investments: portfolioItems
+                .filter((item) => item.source === "personal")
+                .map((item) => ({
+                  id: item.id,
+                  userId: "",
+                  goalId: item.goal.id,
+                  fundName: item.name,
+                  amfiCode: item.amfiCode,
+                  category: item.category,
+                  riskLevel: item.risk,
+                  currentValue: item.currentValue,
+                  investedAmount: item.investedAmount,
+                  monthlySip: item.monthlySip,
+                  sipDay: item.sipDay,
+                  createdAt: "",
+                  updatedAt: "",
+                })),
+            }).map((summary) => {
+              const { goal } = summary;
               const isDeleting = deletingGoalId === goal.id;
               return (
                 <li
                   key={goal.id}
                   className="flex items-start justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-3.5"
                 >
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold text-white">{goal.name}</p>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="truncate text-sm font-semibold text-white">{goal.name}</p>
+                      <span className="shrink-0 rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-zinc-300">
+                        {summary.linkedInvestmentCount}{" "}
+                        {summary.linkedInvestmentCount === 1 ? "linked SIP" : "linked SIPs"}
+                      </span>
+                    </div>
                     <p className="mt-0.5 text-xs text-zinc-300">
                       Target <b className="text-white">{inr(goal.targetCorpus)}</b>
                     </p>
                     <p className="mt-0.5 text-xs text-zinc-400">
                       Horizon: {formatDurationLabel(goal.durationMonths)}
                     </p>
+                    {summary.linkedInvestmentCount > 0 ? (
+                      <div className="mt-2.5 space-y-1.5 border-t border-white/10 pt-2">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="text-zinc-400">Combined value</span>
+                          <b className="text-white">{inr(summary.combinedCurrentValue)}</b>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="text-zinc-400">Combined SIP</span>
+                          <span className="font-semibold text-violet-300">
+                            {inr(summary.combinedMonthlySip)}/mo
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-violet-500 to-emerald-400"
+                              style={{ width: `${summary.progressPercentage}%` }}
+                            />
+                          </div>
+                          <span className="shrink-0 text-xs font-medium text-zinc-300">
+                            {summary.progressPercentage}%
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="mt-2 border-t border-white/10 pt-2 text-xs text-zinc-400">
+                        No investments linked yet
+                      </p>
+                    )}
                   </div>
                   {onDeleteGoal && (
                     <button

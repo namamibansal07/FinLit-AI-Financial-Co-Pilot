@@ -24,6 +24,7 @@ import {
 } from "@/lib/sip-charts";
 import {
   DEFAULT_RETURN_RATES,
+  SIP_SCENARIO_IDS,
   compareAllScenarios,
   compareScenariosForRate,
   simulateSipScenario,
@@ -83,6 +84,81 @@ describe("SIP contribution comparisons", () => {
     expect(trajectory).toHaveLength(9); // Yr 0..Yr 8
     expect(trajectory[0]?.continueCorpus).toBe(450_000);
     expect(trajectory[8]?.continueCorpus).toBeGreaterThan(trajectory[8]!.selectedCorpus);
+  });
+
+  it("covers exact requested months, labels partial years accurately, handles <3 months, and matches engine results", () => {
+    const base = {
+      currentValue: 100_000,
+      monthlySip: 5_000,
+      targetCorpus: 500_000,
+    };
+
+    // Short durations (<3 months) and sub-year horizons (3, 6 months)
+    const twoMonth = buildWealthTrajectory({ ...base, durationMonths: 2 }, 0.1, "pause");
+    expect(twoMonth.map((pt) => ({ month: pt.month, label: pt.label }))).toEqual([
+      { month: 0, label: "Mo 0" },
+      { month: 1, label: "Mo 1" },
+      { month: 2, label: "Mo 2" },
+    ]);
+
+    const oneMonth = buildWealthTrajectory({ ...base, durationMonths: 1 }, 0.1, "pause");
+    expect(oneMonth.map((pt) => ({ month: pt.month, label: pt.label }))).toEqual([
+      { month: 0, label: "Mo 0" },
+      { month: 1, label: "Mo 1" },
+    ]);
+
+    const threeMonth = buildWealthTrajectory({ ...base, durationMonths: 3 }, 0.1, "pause");
+    expect(threeMonth.map((pt) => ({ month: pt.month, label: pt.label }))).toEqual([
+      { month: 0, label: "Mo 0" },
+      { month: 1, label: "Mo 1" },
+      { month: 2, label: "Mo 2" },
+      { month: 3, label: "Mo 3" },
+    ]);
+
+    const sixMonth = buildWealthTrajectory({ ...base, durationMonths: 6 }, 0.1, "reduce");
+    expect(sixMonth.map((pt) => ({ month: pt.month, label: pt.label }))).toEqual([
+      { month: 0, label: "Mo 0" },
+      { month: 1, label: "Mo 1" },
+      { month: 2, label: "Mo 2" },
+      { month: 3, label: "Mo 3" },
+      { month: 4, label: "Mo 4" },
+      { month: 5, label: "Mo 5" },
+      { month: 6, label: "Mo 6" },
+    ]);
+
+    // Non-multiple-of-12 durations (15 and 18 months): must not truncate at Yr 1 or mislabel as Yr 2
+    const fifteenMonth = buildWealthTrajectory({ ...base, durationMonths: 15 }, 0.1, "skip");
+    expect(fifteenMonth.map((pt) => ({ month: pt.month, label: pt.label }))).toEqual([
+      { month: 0, label: "Yr 0" },
+      { month: 12, label: "Yr 1" },
+      { month: 15, label: "15 mo" },
+    ]);
+
+    const eighteenMonth = buildWealthTrajectory({ ...base, durationMonths: 18 }, 0.12, "pause");
+    expect(eighteenMonth.map((pt) => ({ month: pt.month, label: pt.label }))).toEqual([
+      { month: 0, label: "Yr 0" },
+      { month: 12, label: "Yr 1" },
+      { month: 18, label: "18 mo" },
+    ]);
+
+    // Exact engine parity across 1, 2, 3, 6, 15, 18, and 96 months for all 4 scenarios and 3 return rates
+    for (const durationMonths of [1, 2, 3, 6, 15, 18, 96]) {
+      const simInput = { ...base, durationMonths };
+      for (const rate of DEFAULT_RETURN_RATES) {
+        const expectedByScenario = compareScenariosForRate(simInput, rate);
+        for (const scenarioId of SIP_SCENARIO_IDS) {
+          const points = buildWealthTrajectory(simInput, rate, scenarioId);
+          const lastPoint = points[points.length - 1]!;
+          expect(lastPoint.month).toBe(durationMonths);
+          expect(lastPoint.continueCorpus).toBe(
+            Math.round(expectedByScenario.continue.projectedCorpus),
+          );
+          expect(lastPoint.selectedCorpus).toBe(
+            Math.round(expectedByScenario[scenarioId].projectedCorpus),
+          );
+        }
+      }
+    }
   });
 });
 

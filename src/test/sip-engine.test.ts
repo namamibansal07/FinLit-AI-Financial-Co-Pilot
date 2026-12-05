@@ -3,13 +3,20 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_RETURN_RATES,
   SAMPLE_INVESTOR_INPUT,
+  SIP_SCENARIO_IDS,
+  buildCombinedGoalSimulationInput,
+  compareAllCombinedGoalScenarios,
   compareAllScenarios,
+  compareCombinedGoalScenariosForRate,
   compareScenariosForRate,
+  getCombinedContributionForMonth,
   getContributionForMonth,
+  simulateCombinedGoalScenario,
   simulateSipScenario,
   toEffectiveMonthlyRate,
   type SipSimulationInput,
 } from "@/lib/sip-engine";
+import { buildWealthTrajectory } from "@/lib/sip-charts";
 
 function closedFormContinueCorpus(
   currentValue: number,
@@ -379,6 +386,138 @@ describe("SIP calculation engine across all scenarios and return assumptions", (
     }
     for (const badReduced of [-1, Number.NaN, Number.POSITIVE_INFINITY, 6_000]) {
       expect(() => getContributionForMonth("reduce", 1, 5_000, badReduced)).toThrow(RangeError);
+    }
+  });
+});
+
+describe("Combined financial goal SIP simulation", () => {
+  const twoInvestments = [
+    { id: "fund-a", currentValue: 200_000, monthlySip: 6_000 },
+    { id: "fund-b", currentValue: 150_000, monthlySip: 4_000 },
+  ] as const;
+
+  const threeInvestments = [
+    { id: "fund-a", currentValue: 100_000, monthlySip: 6_000 },
+    { id: "fund-b", currentValue: 80_000, monthlySip: 4_000 },
+    { id: "fund-c", currentValue: 20_000, monthlySip: 0 },
+  ] as const;
+
+  it("aggregates two and three linked investments without double-counting and rejects duplicates", () => {
+    const setupTwo = buildCombinedGoalSimulationInput({
+      investments: twoInvestments,
+      selectedInvestmentId: "fund-a",
+      durationMonths: 60,
+      targetCorpus: 1_500_000,
+    });
+    expect(setupTwo.combinedCurrentValue).toBe(350_000);
+    expect(setupTwo.combinedMonthlySip).toBe(10_000);
+    expect(setupTwo.selectedMonthlySip).toBe(6_000);
+    expect(setupTwo.siblingMonthlySip).toBe(4_000);
+
+    const setupThree = buildCombinedGoalSimulationInput({
+      investments: threeInvestments,
+      selectedInvestmentId: "fund-b",
+      durationMonths: 48,
+      targetCorpus: 1_200_000,
+    });
+    expect(setupThree.combinedCurrentValue).toBe(200_000);
+    expect(setupThree.combinedMonthlySip).toBe(10_000);
+    expect(setupThree.selectedMonthlySip).toBe(4_000);
+    expect(setupThree.siblingMonthlySip).toBe(6_000);
+
+    expect(() =>
+      buildCombinedGoalSimulationInput({
+        investments: [twoInvestments[0]!, twoInvestments[0]!],
+        selectedInvestmentId: "fund-a",
+        durationMonths: 12,
+        targetCorpus: 500_000,
+      }),
+    ).toThrow(RangeError);
+  });
+
+  it("applies Continue, Reduce, Skip, and Pause only to the selected investment while siblings continue", () => {
+    const params = {
+      investments: twoInvestments,
+      selectedInvestmentId: "fund-a", // ₹6,000/mo selected; ₹4,000/mo sibling continues
+      durationMonths: 12,
+      targetCorpus: 600_000,
+    };
+
+    expect(getCombinedContributionForMonth(params, "continue", 1)).toBe(10_000);
+    expect(getCombinedContributionForMonth(params, "continue", 4)).toBe(10_000);
+
+    // Reduce: half of Fund A (3,000) + full Fund B (4,000) in month 1, then 10,000
+    expect(getCombinedContributionForMonth(params, "reduce", 1)).toBe(7_000);
+    expect(getCombinedContributionForMonth(params, "reduce", 2)).toBe(10_000);
+
+    // Skip: 0 from Fund A + 4,000 from Fund B in month 1, then 10,000
+    expect(getCombinedContributionForMonth(params, "skip", 1)).toBe(4_000);
+    expect(getCombinedContributionForMonth(params, "skip", 2)).toBe(10_000);
+
+    // Pause: 0 from Fund A + 4,000 from Fund B in months 1..3, then 10,000 from month 4
+    expect(getCombinedContributionForMonth(params, "pause", 1)).toBe(4_000);
+    expect(getCombinedContributionForMonth(params, "pause", 2)).toBe(4_000);
+    expect(getCombinedContributionForMonth(params, "pause", 3)).toBe(4_000);
+    expect(getCombinedContributionForMonth(params, "pause", 4)).toBe(10_000);
+
+    const { results } = compareCombinedGoalScenariosForRate(params, 0.1);
+    expect(results.continue.totalContributions).toBe(120_000);
+    expect(results.reduce.totalContributions).toBe(117_000);
+    expect(results.skip.totalContributions).toBe(114_000);
+    expect(results.pause.totalContributions).toBe(102_000);
+
+    // Selected fund's existing currentValue (200k) + sibling (150k) = 350k both stay invested & compound
+    const r = toEffectiveMonthlyRate(0.1);
+    const expectedSiblingAlone = closedFormContinueCorpus(150_000, 4_000, 12, 0.1);
+    const expectedSelectedPaused = simulateSipScenario(
+      { currentValue: 200_000, monthlySip: 6_000, durationMonths: 12, targetCorpus: 0 },
+      "pause",
+      0.1,
+    ).projectedCorpus;
+    expect(results.pause.projectedCorpus).toBeCloseTo(
+      expectedSiblingAlone + expectedSelectedPaused,
+      6,
+    );
+    expect(results.pause.differenceVsContinue).toBeCloseTo(
+      -6_000 * (Math.pow(1 + r, 11) + Math.pow(1 + r, 10) + Math.pow(1 + r, 9)),
+      6,
+    );
+  });
+
+  it("handles 1, 2, 3, 6, 15, 18, and 96-month horizons across 6%, 10%, 12% and matches trajectory", () => {
+    for (const durationMonths of [1, 2, 3, 6, 15, 18, 96]) {
+      const params = {
+        investments: threeInvestments,
+        selectedInvestmentId: "fund-a",
+        durationMonths,
+        targetCorpus: 900_000,
+      };
+      const all = compareAllCombinedGoalScenarios(params, DEFAULT_RETURN_RATES);
+
+      for (const rate of DEFAULT_RETURN_RATES) {
+        const byScenario = compareCombinedGoalScenariosForRate(params, rate);
+        const pauseMonths = Math.min(3, durationMonths);
+        expect(byScenario.results.pause.totalContributions).toBe(
+          (durationMonths - pauseMonths) * 6_000 + durationMonths * 4_000,
+        );
+
+        for (const scenarioId of SIP_SCENARIO_IDS) {
+          const single = simulateCombinedGoalScenario(params, scenarioId, rate);
+          const fromAll = all.results.find(
+            (item) => item.annualReturnRate === rate && item.scenario === scenarioId,
+          );
+          expect(fromAll).toEqual(single.result);
+          expect(single.result).toEqual(byScenario.results[scenarioId]);
+          expect(single.result.goalTarget).toBe(900_000);
+
+          const trajectory = buildWealthTrajectory(single.simulationInput, rate, scenarioId);
+          const last = trajectory[trajectory.length - 1]!;
+          expect(last.month).toBe(durationMonths);
+          expect(last.continueCorpus).toBe(Math.round(byScenario.results.continue.projectedCorpus));
+          expect(last.selectedCorpus).toBe(Math.round(single.result.projectedCorpus));
+          expect(last.goalTarget).toBe(900_000);
+        }
+      }
     }
   });
 });

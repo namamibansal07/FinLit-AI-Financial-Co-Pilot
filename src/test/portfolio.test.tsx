@@ -75,9 +75,13 @@ import {
   type FinancialGoal,
   type InvestmentRecord,
   type UserPortfolio,
+  buildCombinedGoalContext,
   createFinancialGoalSchema,
   createInvestmentSchema,
+  summarizePortfolioGoals,
 } from "@/lib/portfolio.types";
+import { inr } from "@/lib/funds";
+import { simulateSipScenario } from "@/lib/sip-engine";
 import { Route as IndexRoute } from "@/routes/index";
 
 const VERIFIED_USER: AuthenticatedUser = {
@@ -1046,5 +1050,134 @@ describe("FinLit Phase 2 Stage 1 personal portfolio & onboarding", () => {
     });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(await screen.findByText(/Removed financial goal\./i)).toBeInTheDocument();
+  });
+
+  it("summarizes multi-investment goals, isolates unlinked funds, and simulates combined goal impact without double-counting", async () => {
+    mockSignedInBrowserUser(VERIFIED_USER);
+    const goalHome = makeGoal({
+      id: GOAL_HOUSE_UUID,
+      name: "Home Down Payment",
+      targetCorpus: 2_000_000,
+      durationMonths: 60,
+    });
+    const goalEmpty = makeGoal({
+      id: GOAL_RETIRE_UUID,
+      name: "World Tour",
+      targetCorpus: 500_000,
+      durationMonths: 36,
+    });
+
+    const invA = makeInvestment({
+      id: INV_1_UUID,
+      goalId: goalHome.id,
+      fundName: "Home Core Flexi",
+      currentValue: 300_000,
+      investedAmount: 240_000,
+      monthlySip: 8_000,
+    });
+    const invB = makeInvestment({
+      id: INV_2_UUID,
+      goalId: goalHome.id,
+      fundName: "Home Debt Cushion",
+      currentValue: 200_000,
+      investedAmount: 180_000,
+      monthlySip: 4_000,
+    });
+    const invZero = makeInvestment({
+      id: "33333333-3333-4333-8333-333333333333",
+      goalId: goalHome.id,
+      fundName: "Home Zero SIP",
+      currentValue: 100_000,
+      investedAmount: 100_000,
+      monthlySip: 0,
+    });
+    const invUnlinked = makeInvestment({
+      id: "44444444-4444-4444-8444-444444444444",
+      goalId: null,
+      fundName: "Unlinked Satellite Fund",
+      currentValue: 50_000,
+      investedAmount: 40_000,
+      monthlySip: 2_000,
+    });
+
+    const portfolio: UserPortfolio = {
+      goals: [goalHome, goalEmpty],
+      investments: [invA, invB, invZero, invUnlinked],
+    };
+
+    const summaries = summarizePortfolioGoals(portfolio);
+    const homeSummary = summaries.find((s) => s.goal.id === goalHome.id)!;
+    const emptySummary = summaries.find((s) => s.goal.id === goalEmpty.id)!;
+    expect(homeSummary.linkedInvestmentCount).toBe(3);
+    expect(homeSummary.combinedCurrentValue).toBe(600_000);
+    expect(homeSummary.combinedMonthlySip).toBe(12_000);
+    expect(homeSummary.progressPercentage).toBe(30);
+    expect(emptySummary.linkedInvestmentCount).toBe(0);
+    expect(emptySummary.combinedCurrentValue).toBe(0);
+    expect(emptySummary.progressPercentage).toBe(0);
+    expect(buildCombinedGoalContext(portfolio, null)).toBeNull();
+
+    render(<FinLitApp initialUser={VERIFIED_USER} initialPortfolio={portfolio} />);
+
+    // Portfolio-wide KPIs must sum individual investments once (650k value, 14k SIP), never double-counting goals
+    expect(screen.getByText(inr(650_000))).toBeInTheDocument();
+    expect(screen.getByText(inr(14_000))).toBeInTheDocument();
+
+    // Dashboard goal cards display combined goal values and empty state for unlinked goals
+    expect(screen.getByText("3 linked SIPs")).toBeInTheDocument();
+    expect(screen.getByText(inr(600_000))).toBeInTheDocument();
+    expect(screen.getByText("₹12,000/mo")).toBeInTheDocument();
+    expect(screen.getByText("30%")).toBeInTheDocument();
+    expect(screen.getByText("0 linked SIPs")).toBeInTheDocument();
+    expect(screen.getByText("No investments linked yet")).toBeInTheDocument();
+
+    // Selecting Home Core Flexi (₹8,000/mo) keeps sibling SIPs (₹4,000/mo) continuing
+    fireEvent.click(screen.getByRole("button", { name: /Pause SIP for Home Core Flexi/i }));
+
+    const expectedPauseA = simulateSipScenario(
+      {
+        currentValue: 600_000,
+        monthlySip: 8_000,
+        siblingMonthlySip: 4_000,
+        durationMonths: 60,
+        targetCorpus: 2_000_000,
+      },
+      "pause",
+      0.1,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Pause my SIP anyway/i }));
+    expect(screen.getByText(/Combined goal portfolio \(3 investments\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Siblings/i)).toBeInTheDocument();
+    expect(screen.getAllByText(inr(expectedPauseA.projectedCorpus)).length).toBeGreaterThanOrEqual(
+      1,
+    );
+
+    // Switching to Home Debt Cushion (₹4,000/mo) adjusts Fund B while Fund A (₹8,000/mo) continues
+    fireEvent.click(screen.getAllByRole("button", { name: /Back to Decision Centre/i })[0]!);
+    fireEvent.click(screen.getByRole("button", { name: /Back to Dashboard/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Pause SIP for Home Debt Cushion/i }));
+    const expectedPauseB = simulateSipScenario(
+      {
+        currentValue: 600_000,
+        monthlySip: 4_000,
+        siblingMonthlySip: 8_000,
+        durationMonths: 60,
+        targetCorpus: 2_000_000,
+      },
+      "pause",
+      0.1,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Pause my SIP anyway/i }));
+    expect(screen.getAllByText(inr(expectedPauseB.projectedCorpus)).length).toBeGreaterThanOrEqual(
+      1,
+    );
+
+    // Selecting unlinked investment restores independent 96-month, 0-target simulation
+    fireEvent.click(screen.getAllByRole("button", { name: /Back to Decision Centre/i })[0]!);
+    fireEvent.click(screen.getByRole("button", { name: /Back to Dashboard/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Pause SIP for Unlinked Satellite Fund/i }));
+    expect(screen.queryByText(/Combined goal value/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Default 8-year horizon/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/No target set/i).length).toBeGreaterThanOrEqual(1);
   });
 });

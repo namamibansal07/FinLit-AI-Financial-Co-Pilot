@@ -75,36 +75,61 @@ export type ScenarioCardData = {
 function getCadenceText(
   id: SipScenarioId,
   monthlySip: number,
+  durationMonths?: number,
+  siblingMonthlySip = 0,
 ): { cadence: string; cadenceNote?: string } {
+  const effectivePauseMonths =
+    durationMonths !== undefined ? Math.min(3, Math.max(1, durationMonths)) : 3;
+  const siblingSuffix = siblingMonthlySip > 0 ? ` (+${inr(siblingMonthlySip)}/mo siblings)` : "";
+
   switch (id) {
     case "continue":
-      return { cadence: `${inr(monthlySip)} / month` };
+      return {
+        cadence: `${inr(monthlySip)} / month`,
+        ...(siblingMonthlySip > 0 ? { cadenceNote: `+${inr(siblingMonthlySip)}/mo siblings` } : {}),
+      };
     case "reduce":
       return {
         cadence: `${inr(monthlySip / 2)} for 1 month`,
-        cadenceNote: `then ${inr(monthlySip)} / month`,
+        cadenceNote: `then ${inr(monthlySip)} / month${siblingSuffix}`,
       };
     case "skip":
       return {
         cadence: `${inr(0)} next instalment`,
-        cadenceNote: `then ${inr(monthlySip)} / month`,
+        cadenceNote: `then ${inr(monthlySip)} / month${siblingSuffix}`,
       };
-    case "pause":
+    case "pause": {
+      const pauseLabel = `${inr(0)} for ${effectivePauseMonths} month${effectivePauseMonths === 1 ? "" : "s"}`;
+      if (durationMonths !== undefined && durationMonths <= effectivePauseMonths) {
+        return siblingMonthlySip > 0
+          ? { cadence: pauseLabel, cadenceNote: `+${inr(siblingMonthlySip)}/mo siblings` }
+          : { cadence: pauseLabel };
+      }
       return {
-        cadence: `${inr(0)} for 3 months`,
-        cadenceNote: `then ${inr(monthlySip)} / month`,
+        cadence: pauseLabel,
+        cadenceNote: `then ${inr(monthlySip)} / month${siblingSuffix}`,
       };
+    }
   }
 }
 
 export function formatScenarioCards(
   monthlySip: number,
   byScenario: Record<SipScenarioId, SipScenarioResult>,
+  options?: {
+    durationMonths?: number | undefined;
+    siblingMonthlySip?: number | undefined;
+  },
 ): ScenarioCardData[] {
   return SIP_SCENARIO_IDS.map((id) => {
     const result = byScenario[id];
     const meta = SCENARIO_META[id];
-    const cadenceText = getCadenceText(id, monthlySip);
+    const cadenceText = getCadenceText(
+      id,
+      monthlySip,
+      options?.durationMonths,
+      options?.siblingMonthlySip ?? 0,
+    );
 
     return {
       id,
@@ -142,37 +167,58 @@ export type TrajectoryPoint = {
   goalTarget: number;
 };
 
+function buildTrajectoryCheckpoints(
+  durationMonths: number,
+): Array<{ month: number; label: string }> {
+  const safeDuration = Math.max(0, Math.floor(durationMonths));
+  if (safeDuration === 0) {
+    return [{ month: 0, label: "Mo 0" }];
+  }
+
+  if (safeDuration < 12) {
+    return Array.from({ length: safeDuration + 1 }, (_, month) => ({
+      month,
+      label: `Mo ${month}`,
+    }));
+  }
+
+  const checkpoints: Array<{ month: number; label: string }> = [];
+  for (let month = 0; month <= safeDuration; month += 12) {
+    checkpoints.push({ month, label: `Yr ${month / 12}` });
+  }
+
+  if (safeDuration % 12 !== 0) {
+    checkpoints.push({ month: safeDuration, label: `${safeDuration} mo` });
+  }
+
+  return checkpoints;
+}
+
 /**
- * Generates yearly trajectory checkpoints using `sip-engine.ts` without duplicating math.
+ * Generates trajectory checkpoints using `sip-engine.ts` without duplicating math,
+ * always terminating at the exact requested `durationMonths`.
  */
 export function buildWealthTrajectory(
   input: SipSimulationInput,
   annualReturnRate: number,
   selectedDecision: SipScenarioId,
 ): TrajectoryPoint[] {
-  const totalYears = Math.max(1, Math.round(input.durationMonths / 12));
-  const points: TrajectoryPoint[] = [];
+  const checkpoints = buildTrajectoryCheckpoints(input.durationMonths);
 
-  for (let year = 0; year <= totalYears; year += 1) {
-    const months = Math.min(input.durationMonths, year * 12);
-    const snapshot = compareScenariosForRate(
-      { ...input, durationMonths: months },
-      annualReturnRate,
-    );
+  return checkpoints.map(({ month, label }) => {
+    const snapshot = compareScenariosForRate({ ...input, durationMonths: month }, annualReturnRate);
     const baseline = snapshot.continue;
     const chosen = snapshot[selectedDecision];
 
-    points.push({
-      label: `Yr ${year}`,
-      month: months,
+    return {
+      label,
+      month,
       continueCorpus: Math.round(baseline.projectedCorpus),
       selectedCorpus: Math.round(chosen.projectedCorpus),
       invested: Math.round(input.currentValue + chosen.totalContributions),
       goalTarget: Math.round(input.targetCorpus),
-    });
-  }
-
-  return points;
+    };
+  });
 }
 
 export function formatCompactInr(value: number): string {

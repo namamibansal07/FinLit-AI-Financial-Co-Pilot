@@ -22,7 +22,11 @@ import {
 } from "recharts";
 import { ClientChart } from "@/components/ClientChart";
 import { type Fund, inr } from "@/lib/funds";
-import { type PortfolioItem, normalizePortfolioItem } from "@/lib/portfolio.types";
+import {
+  type CombinedGoalContext,
+  type PortfolioItem,
+  normalizePortfolioItem,
+} from "@/lib/portfolio.types";
 import {
   DARK_AREA_TOOLTIP_CURSOR,
   DARK_BAR_TOOLTIP_CURSOR,
@@ -93,6 +97,7 @@ export type AiExplanationState = {
 
 export function GoalImpact({
   fund,
+  goalContext = null,
   selectedDecision,
   selectedRate,
   durationMonths,
@@ -108,6 +113,7 @@ export function GoalImpact({
   onConfirm,
 }: {
   fund: PortfolioItem | Fund;
+  goalContext?: CombinedGoalContext | null | undefined;
   selectedDecision: SipScenarioId;
   selectedRate: number;
   durationMonths: number;
@@ -125,8 +131,10 @@ export function GoalImpact({
   const item = normalizePortfolioItem(fund);
   const activeResult = scenarioResults[selectedDecision];
   const decisionMeta = SCENARIO_META[selectedDecision];
-  const currentValue = item.currentValue;
+  const isCombinedGoal = Boolean(goalContext && goalContext.linkedInvestmentCount > 1);
+  const currentValue = isCombinedGoal ? goalContext!.combinedCurrentValue : item.currentValue;
   const monthlySip = item.monthlySip;
+  const siblingMonthlySip = isCombinedGoal ? goalContext!.siblingMonthlySip : 0;
   const durationYears = Number((durationMonths / 12).toFixed(1));
   const hasLinkedGoal = item.goal.isLinked && activeResult.goalTarget > 0;
   const goalPct = hasLinkedGoal
@@ -186,6 +194,13 @@ export function GoalImpact({
             <p className="mt-1 text-xs font-light text-zinc-300 sm:text-sm">
               {decisionMeta.summary}
             </p>
+            {isCombinedGoal && (
+              <p className="mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-xl border border-violet-400/25 bg-violet-500/10 px-3 py-1.5 text-xs text-violet-100">
+                Combined goal portfolio ({goalContext!.linkedInvestmentCount} investments) ·
+                Simulating <b className="text-white">{item.name}</b> while other linked SIPs
+                continue ({inr(siblingMonthlySip)}/mo).
+              </p>
+            )}
           </div>
           <div className="flex w-full items-center gap-4 rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 sm:w-auto sm:shrink-0">
             <GoalRing
@@ -238,7 +253,9 @@ export function GoalImpact({
 
         <div className="mt-4 flex items-center justify-between gap-3 text-xs text-zinc-400">
           <span>
-            Current value {inr(currentValue)} · SIP {inr(monthlySip)}/mo
+            {isCombinedGoal
+              ? `Combined value ${inr(currentValue)} · Selected SIP ${inr(monthlySip)}/mo + Siblings ${inr(siblingMonthlySip)}/mo`
+              : `Current value ${inr(currentValue)} · SIP ${inr(monthlySip)}/mo`}
           </span>
           <span className={`font-semibold ${activeGoalDisplay.className}`}>
             {activeGoalDisplay.text}

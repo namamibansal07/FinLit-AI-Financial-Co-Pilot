@@ -10,8 +10,14 @@ export type SipScenarioId = "continue" | "reduce" | "skip" | "pause";
 export type SipSimulationInput = {
   /** Existing invested value at the start of the remaining duration (in ₹). */
   readonly currentValue: number;
-  /** Original recurring monthly SIP amount (in ₹). */
+  /** Original recurring monthly SIP amount for the selected investment (in ₹). */
   readonly monthlySip: number;
+  /**
+   * Optional combined recurring monthly SIP of sibling investments sharing the same goal (in ₹).
+   * Sibling investments continue their original SIP across all scenarios while temporary
+   * Reduce/Skip/Pause changes apply only to `monthlySip`.
+   */
+  readonly siblingMonthlySip?: number | undefined;
   /** Number of remaining months in the investment horizon. */
   readonly durationMonths: number;
   /** Target corpus for the investor's financial goal (in ₹). */
@@ -118,6 +124,9 @@ export function getContributionForMonth(
 function validateInput(input: SipSimulationInput): void {
   assertNonNegativeFinite(input.currentValue, "currentValue");
   assertNonNegativeFinite(input.monthlySip, "monthlySip");
+  if (input.siblingMonthlySip !== undefined) {
+    assertNonNegativeFinite(input.siblingMonthlySip, "siblingMonthlySip");
+  }
   if (!Number.isInteger(input.durationMonths) || input.durationMonths < 0) {
     throw new RangeError("durationMonths must be a non-negative integer.");
   }
@@ -143,18 +152,16 @@ function runMonthlySimulation(
   annualReturnRate: number,
 ): RawSimulationResult {
   const monthlyReturnRate = toEffectiveMonthlyRate(annualReturnRate);
+  const siblingSip = input.siblingMonthlySip ?? 0;
   let corpus = input.currentValue;
   let totalContributions = 0;
 
   for (let month = 1; month <= input.durationMonths; month += 1) {
-    // Grow existing corpus first, then add end-of-month SIP contribution.
+    // Grow existing corpus first, then add end-of-month SIP contribution (selected + continuing siblings).
     corpus *= 1 + monthlyReturnRate;
-    const contribution = getContributionForMonth(
-      scenario,
-      month,
-      input.monthlySip,
-      input.reducedFirstMonthSip,
-    );
+    const contribution =
+      getContributionForMonth(scenario, month, input.monthlySip, input.reducedFirstMonthSip) +
+      siblingSip;
     corpus += contribution;
     totalContributions += contribution;
   }
@@ -260,4 +267,151 @@ export function compareAllScenarios(
     const byScenario = compareScenariosForRate(input, rate);
     return SIP_SCENARIO_IDS.map((scenarioId) => byScenario[scenarioId]);
   });
+}
+
+export type CombinedGoalInvestmentInput = {
+  readonly id: string;
+  readonly currentValue: number;
+  readonly monthlySip: number;
+};
+
+export type CombinedGoalSimulationParams = {
+  readonly investments: readonly CombinedGoalInvestmentInput[];
+  readonly selectedInvestmentId: string;
+  readonly durationMonths: number;
+  readonly targetCorpus: number;
+  readonly reducedFirstMonthSip?: number | undefined;
+};
+
+export type CombinedGoalSimulationSetup = {
+  readonly combinedCurrentValue: number;
+  readonly combinedMonthlySip: number;
+  readonly selectedMonthlySip: number;
+  readonly siblingMonthlySip: number;
+  readonly simulationInput: SipSimulationInput;
+};
+
+/**
+ * Builds a deduplicated combined-goal simulation input where only the selected investment's
+ * monthly SIP varies under Reduce/Skip/Pause while sibling investments continue their original SIPs.
+ */
+export function buildCombinedGoalSimulationInput(
+  params: CombinedGoalSimulationParams,
+): CombinedGoalSimulationSetup {
+  const seenIds = new Set<string>();
+  let combinedCurrentValue = 0;
+  let combinedMonthlySip = 0;
+  let selectedMonthlySip = 0;
+  let siblingMonthlySip = 0;
+  let foundSelected = false;
+
+  for (const investment of params.investments) {
+    if (seenIds.has(investment.id)) {
+      throw new RangeError(`Duplicate investment id "${investment.id}" in combined goal input.`);
+    }
+    seenIds.add(investment.id);
+    assertNonNegativeFinite(investment.currentValue, "currentValue");
+    assertNonNegativeFinite(investment.monthlySip, "monthlySip");
+
+    combinedCurrentValue += investment.currentValue;
+    combinedMonthlySip += investment.monthlySip;
+
+    if (investment.id === params.selectedInvestmentId) {
+      foundSelected = true;
+      selectedMonthlySip = investment.monthlySip;
+    } else {
+      siblingMonthlySip += investment.monthlySip;
+    }
+  }
+
+  if (!foundSelected) {
+    throw new RangeError(
+      `Selected investment "${params.selectedInvestmentId}" is not linked to this goal.`,
+    );
+  }
+
+  const simulationInput: SipSimulationInput = {
+    currentValue: combinedCurrentValue,
+    monthlySip: selectedMonthlySip,
+    siblingMonthlySip,
+    durationMonths: params.durationMonths,
+    targetCorpus: params.targetCorpus,
+    ...(params.reducedFirstMonthSip !== undefined
+      ? { reducedFirstMonthSip: params.reducedFirstMonthSip }
+      : {}),
+  };
+  validateInput(simulationInput);
+
+  return {
+    combinedCurrentValue,
+    combinedMonthlySip,
+    selectedMonthlySip,
+    siblingMonthlySip,
+    simulationInput,
+  };
+}
+
+/**
+ * Returns the total combined monthly contribution at 1-based `month` for a combined goal.
+ */
+export function getCombinedContributionForMonth(
+  params: CombinedGoalSimulationParams,
+  scenario: SipScenarioId,
+  month: number,
+): number {
+  const setup = buildCombinedGoalSimulationInput(params);
+  if (month > params.durationMonths) {
+    return 0;
+  }
+  return (
+    getContributionForMonth(
+      scenario,
+      month,
+      setup.selectedMonthlySip,
+      params.reducedFirstMonthSip,
+    ) + setup.siblingMonthlySip
+  );
+}
+
+/**
+ * Simulates a single scenario for a combined financial goal at a given annual return assumption.
+ */
+export function simulateCombinedGoalScenario(
+  params: CombinedGoalSimulationParams,
+  scenario: SipScenarioId,
+  annualReturnRate: number,
+): CombinedGoalSimulationSetup & { result: SipScenarioResult } {
+  const setup = buildCombinedGoalSimulationInput(params);
+  return {
+    ...setup,
+    result: simulateSipScenario(setup.simulationInput, scenario, annualReturnRate),
+  };
+}
+
+/**
+ * Compares all four SIP scenarios for a combined financial goal at a given return rate.
+ */
+export function compareCombinedGoalScenariosForRate(
+  params: CombinedGoalSimulationParams,
+  annualReturnRate: number,
+): CombinedGoalSimulationSetup & { results: Record<SipScenarioId, SipScenarioResult> } {
+  const setup = buildCombinedGoalSimulationInput(params);
+  return {
+    ...setup,
+    results: compareScenariosForRate(setup.simulationInput, annualReturnRate),
+  };
+}
+
+/**
+ * Runs all four scenarios across all return assumptions for a combined financial goal.
+ */
+export function compareAllCombinedGoalScenarios(
+  params: CombinedGoalSimulationParams,
+  annualReturnRates: readonly number[] = DEFAULT_RETURN_RATES,
+): CombinedGoalSimulationSetup & { results: SipScenarioResult[] } {
+  const setup = buildCombinedGoalSimulationInput(params);
+  return {
+    ...setup,
+    results: compareAllScenarios(setup.simulationInput, annualReturnRates),
+  };
 }

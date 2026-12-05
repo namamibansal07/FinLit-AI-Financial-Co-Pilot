@@ -3,22 +3,35 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 let browserSupabaseClient: SupabaseClient | undefined;
 
-function readBrowserSupabaseEnv(): { url: string; publishableKey: string } {
+function readOptionalBrowserSupabaseEnv(): { url: string; publishableKey: string } | null {
   const url = import.meta.env["VITE_SUPABASE_URL"];
   const publishableKey = import.meta.env["VITE_SUPABASE_PUBLISHABLE_KEY"];
 
-  if (typeof url !== "string" || url.trim().length === 0) {
-    throw new Error("Missing VITE_SUPABASE_URL environment variable.");
-  }
-
-  if (typeof publishableKey !== "string" || publishableKey.trim().length === 0) {
-    throw new Error("Missing VITE_SUPABASE_PUBLISHABLE_KEY environment variable.");
+  if (
+    typeof url !== "string" ||
+    url.trim().length === 0 ||
+    typeof publishableKey !== "string" ||
+    publishableKey.trim().length === 0
+  ) {
+    return null;
   }
 
   return {
     url: url.trim(),
     publishableKey: publishableKey.trim(),
   };
+}
+
+export function isSupabaseBrowserConfigured(): boolean {
+  return readOptionalBrowserSupabaseEnv() !== null;
+}
+
+function readBrowserSupabaseEnv(): { url: string; publishableKey: string } {
+  const configured = readOptionalBrowserSupabaseEnv();
+  if (!configured) {
+    throw new Error("Authentication service is not configured.");
+  }
+  return configured;
 }
 
 /**

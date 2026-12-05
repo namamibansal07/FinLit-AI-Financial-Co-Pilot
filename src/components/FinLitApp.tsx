@@ -1,11 +1,45 @@
-import { useRef, useState } from "react";
-import { ArrowLeft, CalendarClock, CheckCircle2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  CalendarClock,
+  CheckCircle2,
+  Loader2,
+  LogIn,
+  LogOut,
+  RotateCcw,
+  ShieldCheck,
+  UserCheck,
+  X,
+} from "lucide-react";
+import { AuthModal, type AuthModalMode } from "@/components/AuthModal";
 import { CoPilot } from "@/components/CoPilot";
 import { Dashboard } from "@/components/Dashboard";
 import { GlobeBackdrop } from "@/components/GlobeBackdrop";
 import { type AiExplanationState, GoalImpact } from "@/components/GoalImpact";
+import {
+  GoalFormModal,
+  InvestmentFormModal,
+  PortfolioEmptyState,
+} from "@/components/PortfolioOnboarding";
 import { askGroq } from "@/lib/ai.functions";
-import { FUNDS, type Fund, inr, num } from "@/lib/funds";
+import { formatAuthErrorMessage } from "@/lib/auth.errors";
+import type { AuthenticatedUser } from "@/lib/auth.types";
+import { inr } from "@/lib/funds";
+import {
+  createFinancialGoalFn,
+  createInvestmentFn,
+  deleteFinancialGoalFn,
+  deleteInvestmentFn,
+  getUserPortfolioFn,
+} from "@/lib/portfolio.functions";
+import {
+  type CreateFinancialGoalInput,
+  type CreateInvestmentInput,
+  type PortfolioItem,
+  type UserPortfolio,
+  sampleFundsToPortfolioItems,
+  userPortfolioToItems,
+} from "@/lib/portfolio.types";
 import { ILLUSTRATIVE_DURATION_MONTHS, buildWealthTrajectory } from "@/lib/sip-charts";
 import {
   DEFAULT_RETURN_RATES,
@@ -15,6 +49,7 @@ import {
   type SipScenarioResult,
   type SipSimulationInput,
 } from "@/lib/sip-engine";
+import { checkSupabaseBrowserConfigured, getBrowserSupabaseClient } from "@/lib/supabase.browser";
 
 type View = "dashboard" | "decision" | "impact" | "confirmation";
 
@@ -38,34 +73,434 @@ const INITIAL_AI_STATE: AiExplanationState = {
   customQuestion: "",
 };
 
-export function FinLitApp() {
+function mapSupabaseSessionUser(rawUser: {
+  id: string;
+  email?: string | null | undefined;
+  email_confirmed_at?: string | null | undefined;
+  user_metadata?: Record<string, unknown> | null | undefined;
+}): AuthenticatedUser {
+  const rawName = rawUser.user_metadata?.["full_name"];
+  const fullName = typeof rawName === "string" && rawName.trim().length > 0 ? rawName.trim() : null;
+  return {
+    id: rawUser.id,
+    email: rawUser.email ?? null,
+    emailConfirmed: Boolean(rawUser.email_confirmed_at),
+    fullName,
+  };
+}
+
+const SAMPLE_PORTFOLIO_ITEMS = sampleFundsToPortfolioItems();
+
+export function FinLitApp({
+  initialUser = null,
+  initialPortfolio = null,
+}: {
+  initialUser?: AuthenticatedUser | null | undefined;
+  initialPortfolio?: UserPortfolio | null | undefined;
+} = {}) {
   const [view, setView] = useState<View>("dashboard");
-  const [fund, setFund] = useState<Fund>(FUNDS[0]!);
+  const [selectedSampleItem, setSelectedSampleItem] = useState<PortfolioItem>(
+    SAMPLE_PORTFOLIO_ITEMS[0]!,
+  );
+  const [selectedPersonalId, setSelectedPersonalId] = useState<string | null>(null);
   const [selectedDecision, setSelectedDecision] = useState<SipScenarioId | null>(null);
   const [selectedRate, setSelectedRate] = useState<SupportedReturnRate>(DEFAULT_RETURN_RATES[1]);
-  const [stepAmt, setStepAmt] = useState(num(FUNDS[0]!.sip));
+  const [stepAmt, setStepAmt] = useState(SAMPLE_PORTFOLIO_ITEMS[0]!.monthlySip);
   const [aiState, setAiState] = useState<AiExplanationState>(INITIAL_AI_STATE);
+  const [user, setUser] = useState<AuthenticatedUser | null>(initialUser);
+  const [portfolio, setPortfolio] = useState<UserPortfolio | null>(initialPortfolio);
+  const [portfolioLoading, setPortfolioLoading] = useState<boolean>(
+    Boolean(initialUser && !initialPortfolio),
+  );
+  const [portfolioError, setPortfolioError] = useState<string | null>(null);
+  const [portfolioStatus, setPortfolioStatus] = useState<string | null>(null);
+  const [goalModalOpen, setGoalModalOpen] = useState(false);
+  const [investmentModalOpen, setInvestmentModalOpen] = useState(false);
+  const [deletingGoalId, setDeletingGoalId] = useState<string | null>(null);
+  const [deletingInvestmentId, setDeletingInvestmentId] = useState<string | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<AuthModalMode>("signIn");
+  const [isSigningOut, setIsSigningOut] = useState(false);
+  const [authBannerError, setAuthBannerError] = useState<string | null>(null);
+
   const latestAiTokenRef = useRef(0);
   const inFlightAiTokenRef = useRef<number | null>(null);
   const lastSuccessKeyRef = useRef<string | null>(null);
+  const portfolioFetchTokenRef = useRef(0);
+  const prevUserIdRef = useRef<string | null>(initialUser?.id ?? null);
+  const currentUserIdRef = useRef<string | null>(initialUser?.id ?? null);
+  const fetchedForUserIdRef = useRef<string | null>(
+    initialUser && initialPortfolio ? initialUser.id : null,
+  );
+  const mountedRef = useRef(true);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setUser(initialUser);
+  }, [initialUser]);
+
+  useEffect(() => {
+    if (initialPortfolio !== undefined && initialPortfolio !== null) {
+      setPortfolio(initialPortfolio);
+      setPortfolioLoading(false);
+      setPortfolioError(null);
+      if (initialUser) {
+        fetchedForUserIdRef.current = initialUser.id;
+      }
+    }
+  }, [initialPortfolio, initialUser]);
+
+  const resetAiResult = useCallback(() => {
+    latestAiTokenRef.current += 1;
+    inFlightAiTokenRef.current = null;
+    lastSuccessKeyRef.current = null;
+    setAiState(INITIAL_AI_STATE);
+  }, []);
+
+  const loadPortfolioForUser = useCallback(async (targetUserId: string) => {
+    const fetchToken = ++portfolioFetchTokenRef.current;
+    setPortfolioLoading(true);
+    setPortfolioError(null);
+
+    try {
+      const nextPortfolio = await getUserPortfolioFn();
+      if (
+        !mountedRef.current ||
+        portfolioFetchTokenRef.current !== fetchToken ||
+        currentUserIdRef.current !== targetUserId
+      ) {
+        return;
+      }
+
+      if (nextPortfolio === null) {
+        setPortfolio(null);
+        setPortfolioError("Could not load your personal portfolio right now. Please try again.");
+        return;
+      }
+
+      setPortfolio(nextPortfolio);
+    } catch {
+      if (
+        !mountedRef.current ||
+        portfolioFetchTokenRef.current !== fetchToken ||
+        currentUserIdRef.current !== targetUserId
+      ) {
+        return;
+      }
+      setPortfolioError("Unable to load your personal portfolio right now. Please try again.");
+    } finally {
+      if (mountedRef.current && portfolioFetchTokenRef.current === fetchToken) {
+        setPortfolioLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const nextUserId = user?.id ?? null;
+    const prevUserId = prevUserIdRef.current;
+    currentUserIdRef.current = nextUserId;
+
+    if (nextUserId !== prevUserId) {
+      prevUserIdRef.current = nextUserId;
+      fetchedForUserIdRef.current = null;
+      portfolioFetchTokenRef.current += 1;
+      setView("dashboard");
+      setSelectedPersonalId(null);
+      setSelectedDecision(null);
+      setSelectedRate(DEFAULT_RETURN_RATES[1]);
+      setStepAmt(SAMPLE_PORTFOLIO_ITEMS[0]!.monthlySip);
+      resetAiResult();
+      setGoalModalOpen(false);
+      setInvestmentModalOpen(false);
+      setPortfolioStatus(null);
+      setPortfolioError(null);
+      setDeletingGoalId(null);
+      setDeletingInvestmentId(null);
+
+      if (!nextUserId) {
+        setPortfolio(null);
+        setPortfolioLoading(false);
+        return;
+      }
+
+      setPortfolio(null);
+      fetchedForUserIdRef.current = nextUserId;
+      void loadPortfolioForUser(nextUserId);
+      return;
+    }
+
+    if (nextUserId && fetchedForUserIdRef.current !== nextUserId) {
+      fetchedForUserIdRef.current = nextUserId;
+      void loadPortfolioForUser(nextUserId);
+    }
+  }, [user?.id, loadPortfolioForUser, resetAiResult]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const authStatus = url.searchParams.get("auth");
+    if (authStatus === "verification_failed" || authStatus === "invalid_callback") {
+      setAuthBannerError(
+        "Email verification link expired or invalid. Please sign in or request a new confirmation email.",
+      );
+      url.searchParams.delete("auth");
+      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let authVersion = 0;
+    let unsubscribe: (() => void) | undefined;
+
+    void (async () => {
+      try {
+        if (!(await checkSupabaseBrowserConfigured()) || !active) return;
+
+        const supabase = await getBrowserSupabaseClient();
+        if (!active) return;
+
+        const syncVerifiedUser = async () => {
+          const callVersion = authVersion;
+          try {
+            const { data, error } = await supabase.auth.getUser();
+            if (!active || callVersion !== authVersion) return;
+            if (error || !data.user) {
+              setUser(null);
+              return;
+            }
+            setUser(mapSupabaseSessionUser(data.user));
+          } catch {
+            // Keep existing UI state if verification check fails transiently offline.
+          }
+        };
+
+        void syncVerifiedUser();
+
+        const {
+          data: { subscription },
+        } = supabase.auth.onAuthStateChange((event) => {
+          if (!active) return;
+          if (event === "SIGNED_OUT") {
+            authVersion += 1;
+            setUser(null);
+            return;
+          }
+          if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "USER_UPDATED") {
+            authVersion += 1;
+            void syncVerifiedUser();
+          }
+        });
+
+        if (!active) {
+          subscription.unsubscribe();
+          return;
+        }
+        unsubscribe = () => subscription.unsubscribe();
+      } catch {
+        // Ignore browser client bootstrap errors during unconfigured guest exploration.
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
+
+  const openAuthModal = (mode: AuthModalMode) => {
+    setAuthBannerError(null);
+    setAuthModalMode(mode);
+    setAuthModalOpen(true);
+  };
+
+  const handleSignOut = async () => {
+    if (isSigningOut) return;
+
+    setIsSigningOut(true);
+    setAuthBannerError(null);
+    try {
+      if (!(await checkSupabaseBrowserConfigured())) {
+        setUser(null);
+        return;
+      }
+
+      const supabase = await getBrowserSupabaseClient();
+      const { error } = await supabase.auth.signOut();
+      if (error) {
+        setAuthBannerError(formatAuthErrorMessage(error, "signOut"));
+        return;
+      }
+      setUser(null);
+    } catch (caughtError) {
+      setAuthBannerError(formatAuthErrorMessage(caughtError, "signOut"));
+    } finally {
+      setIsSigningOut(false);
+    }
+  };
+
+  const personalItems = useMemo(
+    () => (portfolio ? userPortfolioToItems(portfolio) : []),
+    [portfolio],
+  );
+
+  const activeItem: PortfolioItem | null = useMemo(() => {
+    if (!user) {
+      return selectedSampleItem;
+    }
+    if (selectedPersonalId) {
+      return personalItems.find((item) => item.id === selectedPersonalId) ?? null;
+    }
+    return null;
+  }, [user, selectedSampleItem, selectedPersonalId, personalItems]);
+
+  useEffect(() => {
+    if (
+      user &&
+      selectedPersonalId &&
+      !personalItems.some((item) => item.id === selectedPersonalId)
+    ) {
+      setSelectedPersonalId(null);
+      setSelectedDecision(null);
+      resetAiResult();
+      setView("dashboard");
+    }
+  }, [user, selectedPersonalId, personalItems, resetAiResult]);
+
+  const handleCreateGoal = async (input: CreateFinancialGoalInput) => {
+    setPortfolioError(null);
+    setPortfolioStatus(null);
+    const result = await createFinancialGoalFn({ data: input });
+    if (result.error || !result.data) {
+      return result;
+    }
+
+    const createdGoal = result.data;
+    const freshPortfolio = await getUserPortfolioFn().catch(() => null);
+    if (freshPortfolio) {
+      setPortfolio(freshPortfolio);
+    } else {
+      setPortfolio((prev) => ({
+        goals: [...(prev?.goals ?? []), createdGoal],
+        investments: prev?.investments ?? [],
+      }));
+    }
+    setPortfolioStatus(`Saved goal "${createdGoal.name}".`);
+    return result;
+  };
+
+  const handleCreateInvestment = async (input: CreateInvestmentInput) => {
+    setPortfolioError(null);
+    setPortfolioStatus(null);
+    const result = await createInvestmentFn({ data: input });
+    if (result.error || !result.data) {
+      return result;
+    }
+
+    const createdInvestment = result.data;
+    const freshPortfolio = await getUserPortfolioFn().catch(() => null);
+    if (freshPortfolio) {
+      setPortfolio(freshPortfolio);
+    } else {
+      setPortfolio((prev) => ({
+        goals: prev?.goals ?? [],
+        investments: [...(prev?.investments ?? []), createdInvestment],
+      }));
+    }
+    setPortfolioStatus(`Added investment "${createdInvestment.fundName}".`);
+    return result;
+  };
+
+  const handleDeleteGoal = async (goalId: string) => {
+    if (deletingGoalId) return;
+    setDeletingGoalId(goalId);
+    setPortfolioError(null);
+    setPortfolioStatus(null);
+    try {
+      const result = await deleteFinancialGoalFn({ data: { goalId } });
+      if (result.error) {
+        setPortfolioError(result.error);
+        return;
+      }
+      const freshPortfolio = await getUserPortfolioFn().catch(() => null);
+      if (freshPortfolio) {
+        setPortfolio(freshPortfolio);
+      } else {
+        setPortfolio((prev) =>
+          prev
+            ? {
+                goals: prev.goals.filter((goal) => goal.id !== goalId),
+                investments: prev.investments.map((inv) =>
+                  inv.goalId === goalId ? { ...inv, goalId: null } : inv,
+                ),
+              }
+            : null,
+        );
+      }
+      setPortfolioStatus("Removed financial goal.");
+    } catch {
+      setPortfolioError("Unable to remove financial goal right now. Please try again.");
+    } finally {
+      setDeletingGoalId(null);
+    }
+  };
+
+  const handleDeleteInvestment = async (investmentId: string) => {
+    if (deletingInvestmentId) return;
+    setDeletingInvestmentId(investmentId);
+    setPortfolioError(null);
+    setPortfolioStatus(null);
+    try {
+      const result = await deleteInvestmentFn({ data: { investmentId } });
+      if (result.error) {
+        setPortfolioError(result.error);
+        return;
+      }
+      if (selectedPersonalId === investmentId) {
+        setSelectedPersonalId(null);
+        setSelectedDecision(null);
+        resetAiResult();
+        setView("dashboard");
+      }
+      const freshPortfolio = await getUserPortfolioFn().catch(() => null);
+      if (freshPortfolio) {
+        setPortfolio(freshPortfolio);
+      } else {
+        setPortfolio((prev) =>
+          prev
+            ? {
+                goals: prev.goals,
+                investments: prev.investments.filter((inv) => inv.id !== investmentId),
+              }
+            : null,
+        );
+      }
+      setPortfolioStatus("Removed investment.");
+    } catch {
+      setPortfolioError("Unable to remove investment right now. Please try again.");
+    } finally {
+      setDeletingInvestmentId(null);
+    }
+  };
+
+  const effectiveItem = activeItem ?? SAMPLE_PORTFOLIO_ITEMS[0]!;
+  const effectiveDurationMonths = effectiveItem.goal.durationMonths;
   const simulationInput: SipSimulationInput = {
-    currentValue: num(fund.current),
-    monthlySip: num(fund.sip),
-    durationMonths: ILLUSTRATIVE_DURATION_MONTHS,
-    targetCorpus: fund.goal.target,
+    currentValue: effectiveItem.currentValue,
+    monthlySip: effectiveItem.monthlySip,
+    durationMonths: effectiveDurationMonths,
+    targetCorpus: effectiveItem.goal.isLinked ? effectiveItem.goal.target : 0,
   };
   const scenarioResults = compareScenariosForRate(simulationInput, selectedRate);
   const allRateResults = compareAllScenarios(simulationInput, DEFAULT_RETURN_RATES);
   const activeDecision: SipScenarioId = selectedDecision ?? "continue";
   const trajectory = buildWealthTrajectory(simulationInput, selectedRate, activeDecision);
-
-  const resetAiResult = () => {
-    latestAiTokenRef.current += 1;
-    inFlightAiTokenRef.current = null;
-    lastSuccessKeyRef.current = null;
-    setAiState(INITIAL_AI_STATE);
-  };
 
   const handleSelectRate = (rate: number) => {
     if (rate === selectedRate || !isSupportedReturnRate(rate)) return;
@@ -75,9 +510,12 @@ export function FinLitApp() {
 
   const handleExplainDecision = async () => {
     if (inFlightAiTokenRef.current !== null) return;
+    if (effectiveItem.source !== "sample" || effectiveItem.sampleFundCode === null) {
+      return;
+    }
 
     const trimmedQuestion = aiState.customQuestion.trim();
-    const requestKey = `${fund.code}|${activeDecision}|${selectedRate}|${trimmedQuestion}`;
+    const requestKey = `${effectiveItem.sampleFundCode}|${activeDecision}|${selectedRate}|${trimmedQuestion}`;
     if (aiState.status === "success" && lastSuccessKeyRef.current === requestKey) {
       return;
     }
@@ -89,7 +527,7 @@ export function FinLitApp() {
     try {
       const response = await askGroq({
         data: {
-          fundCode: fund.code,
+          fundCode: effectiveItem.sampleFundCode,
           decision: activeDecision,
           annualReturnRate: selectedRate,
           ...(trimmedQuestion ? { customQuestion: trimmedQuestion } : {}),
@@ -208,9 +646,51 @@ export function FinLitApp() {
               })}
             </nav>
 
-            <span className="shrink-0 rounded-full border border-white/10 bg-[#181818] px-3 py-1 text-[11px] font-medium text-zinc-200 sm:text-xs">
-              SIP Co-Pilot
-            </span>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="hidden rounded-full border border-white/10 bg-[#181818] px-3 py-1 text-xs font-medium text-zinc-200 md:inline-flex">
+                SIP Co-Pilot
+              </span>
+              {user ? (
+                <div className="flex items-center gap-2">
+                  <span
+                    className="hidden max-w-[160px] truncate rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 sm:inline-flex sm:items-center sm:gap-1"
+                    title={user.email ?? user.fullName ?? undefined}
+                  >
+                    <UserCheck size={12} className="shrink-0 text-emerald-300" />
+                    <span className="truncate">{user.fullName ?? user.email ?? "Signed in"}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleSignOut();
+                    }}
+                    disabled={isSigningOut}
+                    className="pill-glass inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[11px] font-medium sm:text-xs"
+                  >
+                    <LogOut size={13} />
+                    <span>{isSigningOut ? "Signing out..." : "Sign out"}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openAuthModal("signIn")}
+                    className="pill-glass inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[11px] font-medium sm:text-xs"
+                  >
+                    <LogIn size={13} />
+                    <span>Sign in</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAuthModal("signUp")}
+                    className="pill-primary hidden h-8 items-center rounded-full px-3 text-xs font-semibold sm:inline-flex"
+                  >
+                    Create account
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           <nav
@@ -240,21 +720,176 @@ export function FinLitApp() {
         </header>
 
         <main className="mx-auto w-full max-w-5xl flex-1 px-3.5 py-5 sm:px-6 sm:py-9">
+          {authBannerError && (
+            <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+              <span>{authBannerError}</span>
+              <button
+                type="button"
+                onClick={() => setAuthBannerError(null)}
+                aria-label="Dismiss authentication message"
+                className="shrink-0 text-rose-200 hover:text-white"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          {view === "dashboard" &&
+            (user ? (
+              <div className="mb-5 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-zinc-300">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                    <ShieldCheck size={12} />
+                    {user.emailConfirmed ? "Verified account" : "Email unverified"}
+                  </span>
+                  <span>
+                    Signed in as{" "}
+                    <strong className="font-semibold text-white">
+                      {user.fullName ?? user.email ?? "Investor"}
+                    </strong>
+                    .{" "}
+                    {portfolioLoading && portfolio === null
+                      ? "Syncing your personal portfolio..."
+                      : "Your personal portfolio & goals are active."}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleSignOut();
+                  }}
+                  disabled={isSigningOut}
+                  className="text-xs font-medium text-violet-300 hover:text-violet-200"
+                >
+                  Return to guest mode
+                </button>
+              </div>
+            ) : (
+              <div className="mb-6 flex flex-col justify-between gap-4 rounded-2xl border border-white/80 bg-white p-4 text-zinc-900 shadow-[0_18px_45px_rgba(0,0,0,0.45)] sm:flex-row sm:items-center sm:px-6 sm:py-5">
+                <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:gap-3">
+                  <span className="inline-flex shrink-0 items-center rounded-full bg-violet-100 px-3 py-1 text-xs font-semibold text-violet-800">
+                    Guest demo
+                  </span>
+                  <p className="text-xs leading-relaxed text-zinc-700 sm:text-sm">
+                    Explore all SIP scenarios freely. Create a free account when you want to save
+                    personal investments and goals.
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => openAuthModal("signIn")}
+                    className="inline-flex h-10 w-full items-center justify-center rounded-full border border-zinc-300 bg-white px-4 text-sm font-medium text-zinc-900 transition hover:bg-zinc-100 sm:w-auto"
+                  >
+                    Sign in
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAuthModal("signUp")}
+                    className="inline-flex h-10 w-full items-center justify-center rounded-full bg-zinc-950 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-zinc-800 sm:w-auto"
+                  >
+                    Create account
+                  </button>
+                </div>
+              </div>
+            ))}
+
           <div key={view}>
-            {view === "dashboard" && (
-              <Dashboard
-                onPause={(selectedFund) => {
-                  setFund(selectedFund);
-                  setSelectedDecision(null);
-                  setStepAmt(num(selectedFund.sip));
-                  resetAiResult();
-                  setView("decision");
-                }}
-              />
-            )}
-            {view === "decision" && (
+            {view === "dashboard" &&
+              (user ? (
+                portfolioLoading && portfolio === null ? (
+                  <section
+                    aria-busy="true"
+                    className="glass-panel flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-16 text-center"
+                  >
+                    <Loader2 size={26} className="animate-spin text-violet-300" />
+                    <p className="text-sm font-semibold text-white">
+                      Loading your personal portfolio...
+                    </p>
+                    <p className="text-xs text-zinc-400">
+                      Fetching your saved financial goals and investments securely.
+                    </p>
+                  </section>
+                ) : portfolioError && portfolio === null ? (
+                  <section className="glass-panel rounded-2xl p-6 text-center">
+                    <p className="text-sm font-semibold text-white">
+                      Unable to load your personal portfolio
+                    </p>
+                    <p className="mt-1 text-xs text-zinc-400">{portfolioError}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void loadPortfolioForUser(user.id);
+                      }}
+                      className="pill-primary mt-4 inline-flex h-10 items-center gap-2 rounded-full px-5 text-xs font-semibold"
+                    >
+                      <RotateCcw size={14} /> Try again
+                    </button>
+                  </section>
+                ) : personalItems.length === 0 ? (
+                  <PortfolioEmptyState
+                    goals={portfolio?.goals ?? []}
+                    onAddInvestment={() => {
+                      setPortfolioStatus(null);
+                      setPortfolioError(null);
+                      setInvestmentModalOpen(true);
+                    }}
+                    onAddGoal={() => {
+                      setPortfolioStatus(null);
+                      setPortfolioError(null);
+                      setGoalModalOpen(true);
+                    }}
+                    onDeleteGoal={handleDeleteGoal}
+                    deletingGoalId={deletingGoalId}
+                    statusMessage={portfolioStatus}
+                    errorMessage={portfolioError}
+                  />
+                ) : (
+                  <Dashboard
+                    items={personalItems}
+                    goals={portfolio?.goals ?? []}
+                    isPersonal
+                    onPause={(selectedFund) => {
+                      setSelectedPersonalId(selectedFund.id);
+                      setSelectedDecision(null);
+                      setStepAmt(selectedFund.monthlySip);
+                      resetAiResult();
+                      setView("decision");
+                    }}
+                    onAddInvestment={() => {
+                      setPortfolioStatus(null);
+                      setPortfolioError(null);
+                      setInvestmentModalOpen(true);
+                    }}
+                    onAddGoal={() => {
+                      setPortfolioStatus(null);
+                      setPortfolioError(null);
+                      setGoalModalOpen(true);
+                    }}
+                    onDeleteInvestment={handleDeleteInvestment}
+                    onDeleteGoal={handleDeleteGoal}
+                    deletingInvestmentId={deletingInvestmentId}
+                    deletingGoalId={deletingGoalId}
+                    statusMessage={portfolioStatus}
+                    errorMessage={portfolioError}
+                  />
+                )
+              ) : (
+                <Dashboard
+                  items={SAMPLE_PORTFOLIO_ITEMS}
+                  onPause={(selectedFund) => {
+                    setSelectedSampleItem(selectedFund);
+                    setSelectedDecision(null);
+                    setStepAmt(selectedFund.monthlySip);
+                    resetAiResult();
+                    setView("decision");
+                  }}
+                />
+              ))}
+            {view === "decision" && (!user || activeItem !== null) && (
               <CoPilot
-                fund={fund}
+                fund={effectiveItem}
+                durationMonths={effectiveDurationMonths}
                 selectedDecision={selectedDecision}
                 selectedRate={selectedRate}
                 scenarioResults={scenarioResults}
@@ -272,16 +907,21 @@ export function FinLitApp() {
                 onNext={() => setView("impact")}
               />
             )}
-            {view === "impact" && (
+            {view === "impact" && (!user || activeItem !== null) && (
               <GoalImpact
-                fund={fund}
+                fund={effectiveItem}
                 selectedDecision={activeDecision}
                 selectedRate={selectedRate}
-                durationMonths={ILLUSTRATIVE_DURATION_MONTHS}
+                durationMonths={effectiveDurationMonths}
                 scenarioResults={scenarioResults}
                 allRateResults={allRateResults}
                 trajectory={trajectory}
                 aiState={aiState}
+                aiDisabledReason={
+                  effectiveItem.source === "personal"
+                    ? "AI Co-Pilot explanations are currently scoped to verified sample funds in Stage 1. Your personal SIP projections and charts above use your own saved numbers."
+                    : null
+                }
                 onCustomQuestionChange={(customQuestion) =>
                   setAiState((prev) => ({ ...prev, customQuestion }))
                 }
@@ -293,9 +933,9 @@ export function FinLitApp() {
                 onConfirm={() => setView("confirmation")}
               />
             )}
-            {view === "confirmation" && (
+            {view === "confirmation" && (!user || activeItem !== null) && (
               <Resolution
-                fund={fund}
+                fund={effectiveItem}
                 decision={activeDecision}
                 stepAmt={stepAmt}
                 selectedResult={scenarioResults[activeDecision]}
@@ -306,6 +946,33 @@ export function FinLitApp() {
           </div>
         </main>
       </div>
+
+      {user && (
+        <>
+          <GoalFormModal
+            open={goalModalOpen}
+            onClose={() => setGoalModalOpen(false)}
+            onCreateGoal={handleCreateGoal}
+          />
+          <InvestmentFormModal
+            open={investmentModalOpen}
+            goals={portfolio?.goals ?? []}
+            onClose={() => setInvestmentModalOpen(false)}
+            onCreateInvestment={handleCreateInvestment}
+            onSwitchToCreateGoal={() => setGoalModalOpen(true)}
+          />
+        </>
+      )}
+
+      <AuthModal
+        isOpen={authModalOpen}
+        initialMode={authModalMode}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={(signedInUser) => {
+          setUser(signedInUser);
+          setAuthBannerError(null);
+        }}
+      />
     </div>
   );
 }
@@ -318,19 +985,23 @@ function Resolution({
   onBack,
   onReset,
 }: {
-  fund: Fund;
+  fund: PortfolioItem;
   decision: SipScenarioId;
   stepAmt: number;
   selectedResult: SipScenarioResult;
   onBack: () => void;
   onReset: () => void;
 }) {
-  const originalSip = num(fund.sip);
-  const currentValue = num(fund.current);
+  const originalSip = fund.monthlySip;
+  const currentValue = fund.currentValue;
   const totalCorpus = Math.max(1, selectedResult.projectedCorpus);
-  const startPct = (currentValue / totalCorpus) * 100;
-  const contribPct = (selectedResult.totalContributions / totalCorpus) * 100;
-  const gainsPct = Math.max(0, 100 - startPct - contribPct);
+  const startPct = selectedResult.projectedCorpus > 0 ? (currentValue / totalCorpus) * 100 : 0;
+  const contribPct =
+    selectedResult.projectedCorpus > 0
+      ? (selectedResult.totalContributions / totalCorpus) * 100
+      : 0;
+  const gainsPct =
+    selectedResult.projectedCorpus > 0 ? Math.max(0, 100 - startPct - contribPct) : 0;
 
   const message =
     decision === "continue"
@@ -360,7 +1031,7 @@ function Resolution({
         {message}
       </h1>
       <p className="mt-2 text-xs text-zinc-300 sm:text-sm">
-        {fund.name} · {fund.goal.name} goal
+        {fund.name} · {fund.goal.isLinked ? `${fund.goal.name} goal` : "No linked goal"}
       </p>
 
       {/* Corpus Breakdown Infographic */}

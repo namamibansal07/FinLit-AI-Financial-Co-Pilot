@@ -1,7 +1,12 @@
 import { ArrowLeft, ArrowRight, Clock3, Target } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Cell, Tooltip, XAxis, YAxis } from "recharts";
 import { ClientChart } from "@/components/ClientChart";
-import { type Fund, inr, num } from "@/lib/funds";
+import { type Fund, inr } from "@/lib/funds";
+import {
+  type PortfolioItem,
+  formatDurationLabel,
+  normalizePortfolioItem,
+} from "@/lib/portfolio.types";
 import {
   DARK_BAR_TOOLTIP_CURSOR,
   DARK_TOOLTIP_STYLE,
@@ -13,7 +18,13 @@ import { DEFAULT_RETURN_RATES, type SipScenarioId, type SipScenarioResult } from
 
 const ILLUSTRATIVE_DURATION_YEARS = ILLUSTRATIVE_DURATION_MONTHS / 12;
 
-function formatGoalStatus(result: SipScenarioResult): { text: string; className: string } {
+function formatGoalStatus(
+  result: SipScenarioResult,
+  hasLinkedGoal: boolean,
+): { text: string; className: string } {
+  if (!hasLinkedGoal) {
+    return { text: "No target set", className: "text-zinc-400" };
+  }
   if (result.goalStatus === "surplus") {
     return { text: `+${inr(result.goalSurplus)} surplus`, className: "text-emerald-400" };
   }
@@ -24,7 +35,8 @@ function formatGoalStatus(result: SipScenarioResult): { text: string; className:
 }
 
 export type CoPilotProps = {
-  fund: Fund;
+  fund: PortfolioItem | Fund;
+  durationMonths?: number | undefined;
   selectedDecision: SipScenarioId | null;
   selectedRate: number;
   scenarioResults: Record<SipScenarioId, SipScenarioResult>;
@@ -37,6 +49,7 @@ export type CoPilotProps = {
 
 export function CoPilot({
   fund,
+  durationMonths,
   selectedDecision,
   selectedRate,
   scenarioResults,
@@ -46,10 +59,14 @@ export function CoPilot({
   onBack,
   onNext,
 }: CoPilotProps) {
-  const currentValue = num(fund.current);
-  const monthlySip = num(fund.sip);
-  const targetCorpus = fund.goal.target;
-  const progress = targetCorpus > 0 ? Math.min(100, (currentValue / targetCorpus) * 100) : 0;
+  const item = normalizePortfolioItem(fund);
+  const effectiveDurationMonths = durationMonths ?? item.goal.durationMonths;
+  const effectiveYears = Number((effectiveDurationMonths / 12).toFixed(1));
+  const currentValue = item.currentValue;
+  const monthlySip = item.monthlySip;
+  const hasLinkedGoal = item.goal.isLinked && item.goal.target > 0;
+  const targetCorpus = hasLinkedGoal ? item.goal.target : 0;
+  const progress = hasLinkedGoal ? Math.min(100, (currentValue / targetCorpus) * 100) : 0;
 
   const scenarioCards = formatScenarioCards(monthlySip, scenarioResults);
   const rateSummaries = DEFAULT_RETURN_RATES.map((rate) => {
@@ -92,7 +109,7 @@ export function CoPilot({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
               <p className="text-xs font-semibold uppercase tracking-wider text-violet-300">
-                Decision Centre · {fund.category}
+                Decision Centre · {item.category}
               </p>
               <h1
                 id="copilot-title"
@@ -103,9 +120,9 @@ export function CoPilot({
             </div>
             <span
               className="max-w-full truncate rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-zinc-300"
-              title={fund.name}
+              title={item.name}
             >
-              {fund.name}
+              {item.name}
             </span>
           </div>
           <p className="mt-2 text-xs font-light text-zinc-300 sm:text-sm">
@@ -124,11 +141,15 @@ export function CoPilot({
               id="profile-title"
               className="flex items-center gap-2 text-sm font-semibold text-white"
             >
-              <Target size={17} className="text-violet-400" /> {fund.goal.name}
+              <Target size={17} className="text-violet-400" /> {item.goal.name}
             </h2>
             <span className="flex items-center gap-1.5 rounded-full border border-amber-400/20 bg-amber-400/10 px-2.5 py-0.5 text-[11px] text-amber-200">
-              <Clock3 size={13} /> Illustrative {ILLUSTRATIVE_DURATION_YEARS}-year horizon (
-              {ILLUSTRATIVE_DURATION_MONTHS} months assumed · not user-verified)
+              <Clock3 size={13} />{" "}
+              {item.source === "personal" && item.goal.isLinked
+                ? `Goal horizon: ${formatDurationLabel(effectiveDurationMonths)}`
+                : item.source === "personal"
+                  ? `Default ${effectiveYears}-year horizon (${effectiveDurationMonths} months assumed · no goal linked)`
+                  : `Illustrative ${ILLUSTRATIVE_DURATION_YEARS}-year horizon (${ILLUSTRATIVE_DURATION_MONTHS} months assumed · not user-verified)`}
             </span>
           </div>
           <div className="mt-3 flex items-end justify-between gap-3">
@@ -136,11 +157,13 @@ export function CoPilot({
               <p className="text-xs text-zinc-400">Current investment value</p>
               <p className="text-lg font-bold text-white">{inr(currentValue)}</p>
             </div>
-            <p className="text-right text-xs text-zinc-300">Goal target {inr(targetCorpus)}</p>
+            <p className="text-right text-xs text-zinc-300">
+              {hasLinkedGoal ? `Goal target ${inr(targetCorpus)}` : "No financial goal linked"}
+            </p>
           </div>
           <div
             role="progressbar"
-            aria-label={`${fund.goal.name} goal progress`}
+            aria-label={`${item.goal.name} goal progress`}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={progress}
@@ -171,7 +194,9 @@ export function CoPilot({
               </h2>
               <p className="text-xs text-zinc-400">
                 Visual comparison at {Math.round(selectedRate * 100)}% annual return over{" "}
-                {ILLUSTRATIVE_DURATION_YEARS} years
+                {effectiveDurationMonths === ILLUSTRATIVE_DURATION_MONTHS
+                  ? `${ILLUSTRATIVE_DURATION_YEARS} years`
+                  : formatDurationLabel(effectiveDurationMonths)}
               </p>
             </div>
             <div className="flex items-center gap-4 text-[11px] text-zinc-300">
@@ -243,14 +268,14 @@ export function CoPilot({
               Compare your SIP options
             </h2>
             <span className="text-xs text-zinc-400">
-              At {Math.round(selectedRate * 100)}% assumed return · {ILLUSTRATIVE_DURATION_MONTHS}
-              -month horizon
+              At {Math.round(selectedRate * 100)}% assumed return · {effectiveDurationMonths}-month
+              horizon
             </span>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {scenarioCards.map((scenario) => {
               const Icon = scenario.icon;
-              const goalDisplay = formatGoalStatus(scenario.result);
+              const goalDisplay = formatGoalStatus(scenario.result, hasLinkedGoal);
               const isSelected = scenario.id === selectedDecision;
               return (
                 <article
@@ -308,9 +333,12 @@ export function CoPilot({
             })}
           </div>
           <p className="mt-2.5 text-[11px] text-zinc-400">
-            Projections assume end-of-month contributions over an illustrative{" "}
-            {ILLUSTRATIVE_DURATION_MONTHS}-month horizon. Temporary adjustments apply only to the
-            initial month(s) and preserve your {inr(monthlySip)}/month SIP afterward.
+            Projections assume end-of-month contributions over{" "}
+            {item.source === "personal" && item.goal.isLinked
+              ? `your ${effectiveDurationMonths}-month goal horizon`
+              : `an illustrative ${effectiveDurationMonths}-month horizon`}
+            . Temporary adjustments apply only to the initial month(s) and preserve your{" "}
+            {inr(monthlySip)}/month SIP afterward.
           </p>
         </section>
 
@@ -327,7 +355,7 @@ export function CoPilot({
           <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             {rateSummaries.map(({ rate, continueResult, pauseResult }) => {
               const isSelected = rate === selectedRate;
-              const goalDisplay = formatGoalStatus(continueResult);
+              const goalDisplay = formatGoalStatus(continueResult, hasLinkedGoal);
               return (
                 <button
                   key={rate}

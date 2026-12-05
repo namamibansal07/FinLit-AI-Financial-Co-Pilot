@@ -21,7 +21,8 @@ import {
   YAxis,
 } from "recharts";
 import { ClientChart } from "@/components/ClientChart";
-import { type Fund, inr, num } from "@/lib/funds";
+import { type Fund, inr } from "@/lib/funds";
+import { type PortfolioItem, normalizePortfolioItem } from "@/lib/portfolio.types";
 import {
   DARK_AREA_TOOLTIP_CURSOR,
   DARK_BAR_TOOLTIP_CURSOR,
@@ -38,7 +39,13 @@ import {
   type SipScenarioResult,
 } from "@/lib/sip-engine";
 
-function formatGoalStatus(result: SipScenarioResult): { text: string; className: string } {
+function formatGoalStatus(
+  result: SipScenarioResult,
+  hasLinkedGoal: boolean,
+): { text: string; className: string } {
+  if (!hasLinkedGoal) {
+    return { text: "No target set", className: "text-zinc-400" };
+  }
   if (result.goalStatus === "surplus") {
     return { text: `+${inr(result.goalSurplus)} surplus`, className: "text-emerald-400" };
   }
@@ -93,13 +100,14 @@ export function GoalImpact({
   allRateResults,
   trajectory,
   aiState,
+  aiDisabledReason,
   onCustomQuestionChange,
   onExplain,
   onSelectRate,
   onBack,
   onConfirm,
 }: {
-  fund: Fund;
+  fund: PortfolioItem | Fund;
   selectedDecision: SipScenarioId;
   selectedRate: number;
   durationMonths: number;
@@ -107,27 +115,29 @@ export function GoalImpact({
   allRateResults: readonly SipScenarioResult[];
   trajectory: readonly TrajectoryPoint[];
   aiState: AiExplanationState;
+  aiDisabledReason?: string | null | undefined;
   onCustomQuestionChange: (question: string) => void;
   onExplain: () => void;
   onSelectRate: (rate: number) => void;
   onBack: () => void;
   onConfirm: () => void;
 }) {
+  const item = normalizePortfolioItem(fund);
   const activeResult = scenarioResults[selectedDecision];
   const decisionMeta = SCENARIO_META[selectedDecision];
-  const currentValue = num(fund.current);
-  const monthlySip = num(fund.sip);
-  const durationYears = durationMonths / 12;
-  const goalPct =
-    activeResult.goalTarget > 0
-      ? (activeResult.projectedCorpus / activeResult.goalTarget) * 100
-      : 0;
+  const currentValue = item.currentValue;
+  const monthlySip = item.monthlySip;
+  const durationYears = Number((durationMonths / 12).toFixed(1));
+  const hasLinkedGoal = item.goal.isLinked && activeResult.goalTarget > 0;
+  const goalPct = hasLinkedGoal
+    ? (activeResult.projectedCorpus / activeResult.goalTarget) * 100
+    : 0;
   const projectedProgress = Math.min(100, goalPct);
-  const activeGoalDisplay = formatGoalStatus(activeResult);
+  const activeGoalDisplay = formatGoalStatus(activeResult, hasLinkedGoal);
 
   const selectedDecisionAcrossRates = DEFAULT_RETURN_RATES.map((rate) => {
     const match = allRateResults.find(
-      (item) => item.annualReturnRate === rate && item.scenario === selectedDecision,
+      (candidate) => candidate.annualReturnRate === rate && candidate.scenario === selectedDecision,
     );
     return { rate, result: match ?? activeResult };
   });
@@ -136,7 +146,7 @@ export function GoalImpact({
     label: `${Math.round(rate * 100)}%`,
     rate,
     corpus: Math.round(result.projectedCorpus),
-    isMet: result.goalStatus !== "shortfall",
+    isMet: hasLinkedGoal ? result.goalStatus !== "shortfall" : true,
   }));
 
   return (
@@ -151,9 +161,9 @@ export function GoalImpact({
         </button>
         <span
           className="max-w-full truncate rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-zinc-300"
-          title={fund.name}
+          title={item.name}
         >
-          {fund.name}
+          {item.name}
         </span>
       </div>
 
@@ -171,21 +181,27 @@ export function GoalImpact({
                 : selectedDecision === "continue"
                   ? "full horizon"
                   : "1 month"}{" "}
-              · {fund.goal.name}
+              · {item.goal.name}
             </h1>
             <p className="mt-1 text-xs font-light text-zinc-300 sm:text-sm">
               {decisionMeta.summary}
             </p>
           </div>
           <div className="flex w-full items-center gap-4 rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 sm:w-auto sm:shrink-0">
-            <GoalRing pct={goalPct} isMet={activeResult.goalStatus !== "shortfall"} />
+            <GoalRing
+              pct={goalPct}
+              isMet={hasLinkedGoal ? activeResult.goalStatus !== "shortfall" : false}
+            />
             <div className="text-xs">
-              <p className="text-zinc-400">Target {inr(activeResult.goalTarget)}</p>
+              <p className="text-zinc-400">
+                {hasLinkedGoal ? `Target ${inr(activeResult.goalTarget)}` : "No goal target"}
+              </p>
               <p className={`mt-1 text-sm font-bold ${activeGoalDisplay.className}`}>
                 {activeGoalDisplay.text}
               </p>
               <p className="mt-1 flex items-center gap-1 text-[11px] text-zinc-400">
-                <Clock3 size={12} /> {durationYears}-yr ({durationMonths}-mo) assumption
+                <Clock3 size={12} /> {durationYears}-yr ({durationMonths}-mo){" "}
+                {item.source === "personal" && item.goal.isLinked ? "goal horizon" : "assumption"}
               </p>
             </div>
           </div>
@@ -230,7 +246,7 @@ export function GoalImpact({
         </div>
         <div
           role="progressbar"
-          aria-label={`${fund.goal.name} projected goal progress`}
+          aria-label={`${item.goal.name} projected goal progress`}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={projectedProgress}
@@ -267,10 +283,12 @@ export function GoalImpact({
                 {decisionMeta.shortTitle}
               </span>
             )}
-            <span className="flex items-center gap-1.5">
-              <span className="h-0.5 w-3 bg-amber-300" /> Goal (
-              {formatCompactInr(activeResult.goalTarget)})
-            </span>
+            {hasLinkedGoal && (
+              <span className="flex items-center gap-1.5">
+                <span className="h-0.5 w-3 bg-amber-300" /> Goal (
+                {formatCompactInr(activeResult.goalTarget)})
+              </span>
+            )}
           </div>
         </div>
 
@@ -313,12 +331,14 @@ export function GoalImpact({
                 cursor={DARK_AREA_TOOLTIP_CURSOR}
                 {...DARK_TOOLTIP_STYLE}
               />
-              <ReferenceLine
-                y={activeResult.goalTarget}
-                stroke="#fbbf24"
-                strokeDasharray="5 5"
-                strokeWidth={1.5}
-              />
+              {hasLinkedGoal && (
+                <ReferenceLine
+                  y={activeResult.goalTarget}
+                  stroke="#fbbf24"
+                  strokeDasharray="5 5"
+                  strokeWidth={1.5}
+                />
+              )}
               <Area
                 type="monotone"
                 dataKey="continueCorpus"
@@ -376,7 +396,13 @@ export function GoalImpact({
                   axisLine={false}
                   tickLine={false}
                 />
-                <ReferenceLine y={activeResult.goalTarget} stroke="#fbbf24" strokeDasharray="4 4" />
+                {hasLinkedGoal && (
+                  <ReferenceLine
+                    y={activeResult.goalTarget}
+                    stroke="#fbbf24"
+                    strokeDasharray="4 4"
+                  />
+                )}
                 <Tooltip
                   formatter={(val) => [inr(Number(val)), decisionMeta.shortTitle]}
                   cursor={DARK_BAR_TOOLTIP_CURSOR}
@@ -403,7 +429,7 @@ export function GoalImpact({
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3 lg:grid-cols-1">
             {selectedDecisionAcrossRates.map(({ rate, result }) => {
               const isSelected = rate === selectedRate;
-              const goalDisplay = formatGoalStatus(result);
+              const goalDisplay = formatGoalStatus(result, hasLinkedGoal);
               return (
                 <button
                   key={rate}
@@ -440,9 +466,9 @@ export function GoalImpact({
         </h2>
         <div className="mt-3 divide-y divide-white/10 rounded-xl border border-white/10 bg-white/[0.02]">
           {SIP_SCENARIO_IDS.map((scenarioId) => {
-            const item = scenarioResults[scenarioId];
+            const scenarioResult = scenarioResults[scenarioId];
             const isSelected = scenarioId === selectedDecision;
-            const goalDisplay = formatGoalStatus(item);
+            const goalDisplay = formatGoalStatus(scenarioResult, hasLinkedGoal);
             return (
               <div
                 key={scenarioId}
@@ -457,11 +483,11 @@ export function GoalImpact({
                   {isSelected && <span className="ml-2 text-violet-300">(Selected)</span>}
                 </div>
                 <div className="grid grid-cols-3 gap-2 text-zinc-300 sm:flex sm:items-center sm:gap-4 sm:text-right">
-                  <span>{inr(item.projectedCorpus)}</span>
+                  <span>{inr(scenarioResult.projectedCorpus)}</span>
                   <span className="text-amber-300">
-                    {item.differenceVsContinue === 0
+                    {scenarioResult.differenceVsContinue === 0
                       ? "Baseline"
-                      : `−${inr(Math.abs(item.differenceVsContinue))}`}
+                      : `−${inr(Math.abs(scenarioResult.differenceVsContinue))}`}
                   </span>
                   <span className={`text-right ${goalDisplay.className}`}>{goalDisplay.text}</span>
                 </div>
@@ -488,7 +514,7 @@ export function GoalImpact({
           <button
             type="button"
             onClick={onExplain}
-            disabled={aiState.status === "loading"}
+            disabled={Boolean(aiDisabledReason) || aiState.status === "loading"}
             aria-busy={aiState.status === "loading"}
             className="pill-primary inline-flex h-10 shrink-0 items-center gap-2 rounded-full px-4 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60"
           >
@@ -504,25 +530,34 @@ export function GoalImpact({
           </button>
         </div>
 
+        {aiDisabledReason && (
+          <p className="mt-3 rounded-xl border border-amber-400/20 bg-amber-400/10 px-4 py-2.5 text-xs text-amber-100">
+            {aiDisabledReason}
+          </p>
+        )}
+
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            onExplain();
+            if (!aiDisabledReason) {
+              onExplain();
+            }
           }}
           className="mt-3 flex flex-col gap-2 sm:flex-row"
         >
           <input
             type="text"
             value={aiState.customQuestion}
+            disabled={Boolean(aiDisabledReason) || aiState.status === "loading"}
             onChange={(event) => onCustomQuestionChange(event.target.value)}
             maxLength={MAX_CUSTOM_AI_QUESTION_LENGTH}
             placeholder="Optional: ask a short question (e.g. Why is pause costlier than skip?)"
             aria-label="Ask AI Co-Pilot a question"
-            className="h-10 flex-1 rounded-full border border-white/10 bg-white/[0.04] px-4 text-xs text-white placeholder:text-zinc-500 focus:border-violet-400 focus:outline-none"
+            className="h-10 flex-1 rounded-full border border-white/10 bg-white/[0.04] px-4 text-xs text-white placeholder:text-zinc-500 focus:border-violet-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
           />
           <button
             type="submit"
-            disabled={aiState.status === "loading"}
+            disabled={Boolean(aiDisabledReason) || aiState.status === "loading"}
             className="pill-glass inline-flex h-10 shrink-0 items-center justify-center rounded-full px-4 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-60"
           >
             Ask Co-Pilot

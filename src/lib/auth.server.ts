@@ -1,12 +1,8 @@
 import type { EmailOtpType, SupabaseClient } from "@supabase/supabase-js";
+import type { AuthenticatedUser } from "./auth.types";
 import { createSupabaseServerClient } from "./supabase.server";
 
-export type AuthenticatedUser = {
-  id: string;
-  email: string | null;
-  emailConfirmed: boolean;
-  fullName: string | null;
-};
+export type { AuthenticatedUser };
 
 const SUPPORTED_EMAIL_OTP_TYPES = [
   "signup",

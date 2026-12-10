@@ -98,35 +98,86 @@ async function getAuthenticatedSupabaseContext(
   return { ok: true, supabase, user };
 }
 
-export async function getUserPortfolioForCurrentUser(): Promise<UserPortfolio | null> {
-  const ctx = await getAuthenticatedSupabaseContext("Please sign in to view your portfolio.");
-  if (!ctx.ok) {
-    return null;
+export type AuthenticatedPortfolioSession =
+  | {
+      ok: true;
+      supabase: SupabaseClient;
+      user: AuthenticatedUser;
+      portfolio: UserPortfolio;
+    }
+  | {
+      ok: false;
+      reason: "unauthenticated" | "config_error" | "fetch_error";
+      error: string;
+    };
+
+export async function getAuthenticatedPortfolioSession(
+  supabaseClient?: SupabaseClient,
+): Promise<AuthenticatedPortfolioSession> {
+  let supabase: SupabaseClient;
+  try {
+    supabase = supabaseClient ?? createSupabaseServerClient();
+  } catch {
+    return {
+      ok: false,
+      reason: "config_error",
+      error: "Supabase is not configured in this environment.",
+    };
+  }
+
+  const user = await getAuthenticatedUser(supabase);
+  if (!user) {
+    return {
+      ok: false,
+      reason: "unauthenticated",
+      error: "Please sign in to view your portfolio.",
+    };
   }
 
   const [goalsResult, investmentsResult] = await Promise.all([
-    ctx.supabase
+    supabase
       .from("financial_goals")
       .select("id, user_id, name, target_corpus, duration_months, created_at, updated_at")
-      .eq("user_id", ctx.user.id)
+      .eq("user_id", user.id)
       .order("created_at", { ascending: true }),
-    ctx.supabase
+    supabase
       .from("investments")
       .select(
         "id, user_id, goal_id, fund_name, amfi_code, category, risk_level, current_value, invested_amount, monthly_sip, sip_day, created_at, updated_at",
       )
-      .eq("user_id", ctx.user.id)
+      .eq("user_id", user.id)
       .order("created_at", { ascending: true }),
   ]);
 
   if (goalsResult.error || investmentsResult.error) {
-    throw new Error("Unable to load your personal portfolio right now.");
+    return {
+      ok: false,
+      reason: "fetch_error",
+      error: "Unable to load your personal portfolio right now.",
+    };
   }
 
   const goals = ((goalsResult.data ?? []) as FinancialGoalRow[]).map(mapGoalRow);
   const investments = ((investmentsResult.data ?? []) as InvestmentRow[]).map(mapInvestmentRow);
 
-  return { goals, investments };
+  return {
+    ok: true,
+    supabase,
+    user,
+    portfolio: { goals, investments },
+  };
+}
+
+export async function getUserPortfolioForCurrentUser(): Promise<UserPortfolio | null> {
+  const session = await getAuthenticatedPortfolioSession();
+  if (!session.ok) {
+    if (session.reason === "fetch_error") {
+      throw new Error(session.error);
+    }
+    return null;
+  }
+
+  return session.portfolio;
 }
 
 export async function createFinancialGoalForUser(

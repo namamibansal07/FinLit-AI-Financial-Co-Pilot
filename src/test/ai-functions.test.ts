@@ -1,3 +1,4 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -17,7 +18,12 @@ import {
   MAX_CUSTOM_AI_QUESTION_LENGTH,
   SCENARIO_META,
 } from "@/lib/sip-charts";
-import { DEFAULT_RETURN_RATES, SIP_SCENARIO_IDS, simulateSipScenario } from "@/lib/sip-engine";
+import {
+  DEFAULT_RETURN_RATES,
+  SIP_SCENARIO_IDS,
+  simulateCombinedGoalScenario,
+  simulateSipScenario,
+} from "@/lib/sip-engine";
 
 function makeChatCompletionResponse(content: string | null | undefined, status = 200): Response {
   return new Response(
@@ -1211,5 +1217,578 @@ describe("AI rate limiting and token safeguards", () => {
     expect(body.reasoning_effort).toBe("low");
     expect(body.messages[0]).toEqual({ role: "system", content: FINLIT_SYSTEM_POLICY });
     expect(body.messages[1]?.role).toBe("user");
+  });
+});
+
+describe("executeAskGroq personal AI Co-Pilot & quota enforcement", () => {
+  const USER_ID = "11111111-1111-4111-8111-111111111111";
+  const GOAL_ID = "22222222-2222-4222-8222-222222222222";
+  const INV_A_ID = "33333333-3333-4333-8333-333333333333";
+  const INV_B_ID = "44444444-4444-4444-8444-444444444444";
+  const INV_UNLINKED_ID = "55555555-5555-4555-8555-555555555555";
+  const OTHER_USER_INV_ID = "66666666-6666-4666-8666-666666666666";
+
+  const sampleGoals = [
+    {
+      id: GOAL_ID,
+      user_id: USER_ID,
+      name: "Home Down Payment",
+      target_corpus: 2_000_000,
+      duration_months: 60,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    },
+  ];
+
+  const sampleInvestments = [
+    {
+      id: INV_A_ID,
+      user_id: USER_ID,
+      goal_id: GOAL_ID,
+      fund_name: "Personal Flexi Cap",
+      amfi_code: null,
+      category: "Flexi Cap",
+      risk_level: "Moderate",
+      current_value: 350_000,
+      invested_amount: 300_000,
+      monthly_sip: 8_000,
+      sip_day: 5,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      id: INV_B_ID,
+      user_id: USER_ID,
+      goal_id: GOAL_ID,
+      fund_name: "Personal Debt Cushion",
+      amfi_code: null,
+      category: "Debt",
+      risk_level: "Low",
+      current_value: 250_000,
+      invested_amount: 220_000,
+      monthly_sip: 4_000,
+      sip_day: 10,
+      created_at: "2026-01-02T00:00:00Z",
+      updated_at: "2026-01-02T00:00:00Z",
+    },
+    {
+      id: INV_UNLINKED_ID,
+      user_id: USER_ID,
+      goal_id: null,
+      fund_name: "Standalone Index SIP",
+      amfi_code: null,
+      category: "Index",
+      risk_level: "Moderate",
+      current_value: 120_000,
+      invested_amount: 100_000,
+      monthly_sip: 5_000,
+      sip_day: 15,
+      created_at: "2026-01-03T00:00:00Z",
+      updated_at: "2026-01-03T00:00:00Z",
+    },
+  ];
+
+  function createMockSupabase(options?: {
+    authenticated?: boolean;
+    goals?: typeof sampleGoals;
+    investments?: typeof sampleInvestments;
+    initialSucceededCount?: number;
+    claimError?: boolean;
+    finalizeSuccessResult?: boolean;
+    finalizeError?: boolean;
+  }) {
+    const authenticated = options?.authenticated ?? true;
+    const goals = options?.goals ?? sampleGoals;
+    const investments = options?.investments ?? sampleInvestments;
+    let succeededCount = options?.initialSucceededCount ?? 0;
+    let pendingCount = 0;
+    let seq = 0;
+    const rpcCalls: Array<{ fn: string; args?: Record<string, unknown> | undefined }> = [];
+
+    const client = {
+      auth: {
+        getUser: vi.fn().mockResolvedValue(
+          authenticated
+            ? {
+                data: {
+                  user: {
+                    id: USER_ID,
+                    email: "investor@example.com",
+                    email_confirmed_at: "2026-01-01T00:00:00Z",
+                    user_metadata: { full_name: "Private Name" },
+                  },
+                },
+                error: null,
+              }
+            : { data: { user: null }, error: null },
+        ),
+      },
+      from: vi.fn((table: string) => ({
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({
+            order: vi.fn().mockResolvedValue({
+              data: table === "financial_goals" ? goals : investments,
+              error: null,
+            }),
+          })),
+        })),
+      })),
+      rpc: vi.fn(async (fn: string, args?: Record<string, unknown>) => {
+        rpcCalls.push({ fn, args });
+        if (fn === "claim_ai_consultation_slot") {
+          if (options?.claimError) {
+            return { data: null, error: { message: "RPC unavailable" } };
+          }
+          const active = succeededCount + pendingCount;
+          if (active >= 2) {
+            return {
+              data: [
+                {
+                  allowed: false,
+                  consultation_id: null,
+                  remaining_slots: 0,
+                  retry_after_at: "2026-12-11T12:00:00.000Z",
+                },
+              ],
+              error: null,
+            };
+          }
+          pendingCount += 1;
+          seq += 1;
+          return {
+            data: [
+              {
+                allowed: true,
+                consultation_id: `00000000-0000-4000-8000-00000000000${seq}`,
+                remaining_slots: Math.max(0, 2 - (active + 1)),
+                retry_after_at: null,
+              },
+            ],
+            error: null,
+          };
+        }
+
+        if (fn === "finalize_ai_consultation") {
+          if (options?.finalizeError) {
+            return { data: null, error: { message: "Finalize failed" } };
+          }
+          const ok = Boolean(args?.["p_succeeded"]);
+          if (pendingCount > 0) {
+            pendingCount -= 1;
+            if (ok && (options?.finalizeSuccessResult ?? true)) {
+              succeededCount += 1;
+            }
+          }
+          return {
+            data: ok ? (options?.finalizeSuccessResult ?? true) : true,
+            error: null,
+          };
+        }
+
+        return { data: null, error: { message: `Unexpected RPC ${fn}` } };
+      }),
+    };
+
+    return {
+      supabase: client as unknown as SupabaseClient,
+      rpcCalls,
+      getCounts: () => ({ succeededCount, pendingCount }),
+    };
+  }
+
+  it("rejects unauthenticated personal AI requests before calling quota RPCs or Groq", async () => {
+    const { supabase, rpcCalls } = createMockSupabase({ authenticated: false });
+    const fetchMock = vi.fn<typeof fetch>();
+
+    const result = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: INV_A_ID,
+        decision: "pause",
+        annualReturnRate: 0.1,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        supabaseClient: supabase,
+        fallbackRateLimiter: createInMemoryRateLimiter(),
+      },
+    );
+
+    expect(result).toEqual({
+      text: null,
+      error: "Please sign in to use Personal AI Co-Pilot.",
+    });
+    expect(rpcCalls).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects investment IDs not owned by the authenticated user before claiming quota", async () => {
+    const { supabase, rpcCalls } = createMockSupabase();
+    const fetchMock = vi.fn<typeof fetch>();
+
+    const result = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: OTHER_USER_INV_ID,
+        decision: "continue",
+        annualReturnRate: 0.1,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        supabaseClient: supabase,
+        fallbackRateLimiter: createInMemoryRateLimiter(),
+      },
+    );
+
+    expect(result).toEqual({
+      text: null,
+      error: "Selected investment was not found in your portfolio.",
+    });
+    expect(rpcCalls).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("uses server-verified combined-goal context without PII and enforces 2 consultations per 24h", async () => {
+    const { supabase, rpcCalls, getCounts } = createMockSupabase();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => makeChatCompletionResponse("Combined goal explanation."));
+    const limiter = createInMemoryRateLimiter();
+
+    const first = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: INV_A_ID,
+        decision: "pause",
+        annualReturnRate: 0.1,
+        customQuestion: "How do sibling SIPs help?",
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        supabaseClient: supabase,
+        fallbackRateLimiter: limiter,
+      },
+    );
+
+    expect(first).toEqual({
+      text: "Combined goal explanation.",
+      error: null,
+      remainingConsultations: 1,
+      retryAfterAt: null,
+    });
+    expect(getCounts()).toEqual({ succeededCount: 1, pendingCount: 0 });
+
+    const [, init] = fetchMock.mock.calls[0]!;
+    const body = JSON.parse(String(init?.body)) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    const prompt = body.messages[1]!.content;
+    const expected = simulateCombinedGoalScenario(
+      {
+        investments: [
+          { id: INV_A_ID, currentValue: 350_000, monthlySip: 8_000 },
+          { id: INV_B_ID, currentValue: 250_000, monthlySip: 4_000 },
+        ],
+        selectedInvestmentId: INV_A_ID,
+        durationMonths: 60,
+        targetCorpus: 2_000_000,
+      },
+      "pause",
+      0.1,
+    );
+    expect(prompt).toContain("Home Down Payment");
+    expect(prompt).toContain("Personal Flexi Cap");
+    expect(prompt).toContain(inr(600_000));
+    expect(prompt).toContain(`continuing siblings ${inr(4_000)}/mo`);
+    expect(prompt).toContain(inr(expected.result.projectedCorpus));
+    expect(prompt).toContain("How do sibling SIPs help?");
+    expect(prompt).not.toContain("investor@example.com");
+    expect(prompt).not.toContain("Private Name");
+    expect(prompt).not.toContain(USER_ID);
+
+    const second = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: INV_A_ID,
+        decision: "continue",
+        annualReturnRate: 0.1,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        supabaseClient: supabase,
+        fallbackRateLimiter: limiter,
+      },
+    );
+    expect(second.remainingConsultations).toBe(0);
+    expect(getCounts()).toEqual({ succeededCount: 2, pendingCount: 0 });
+
+    // 3rd request within 24h is blocked before calling Groq
+    const third = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: INV_A_ID,
+        decision: "skip",
+        annualReturnRate: 0.1,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        supabaseClient: supabase,
+        fallbackRateLimiter: limiter,
+      },
+    );
+    expect(third).toEqual({
+      text: null,
+      error:
+        "You have used all 2 personal AI consultations for the rolling 24-hour window. Please try again later.",
+      remainingConsultations: 0,
+      retryAfterAt: "2026-12-11T12:00:00.000Z",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(rpcCalls.filter((c) => c.fn === "claim_ai_consultation_slot")).toHaveLength(3);
+  });
+
+  it("marks unlinked personal investments with illustrative 96-month horizon and no fabricated goal", async () => {
+    const { supabase } = createMockSupabase();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(makeChatCompletionResponse("Unlinked investment explanation."));
+
+    const result = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: INV_UNLINKED_ID,
+        decision: "reduce",
+        annualReturnRate: 0.12,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        supabaseClient: supabase,
+        fallbackRateLimiter: createInMemoryRateLimiter(),
+      },
+    );
+
+    expect(result.error).toBeNull();
+    const [, init] = fetchMock.mock.calls[0]!;
+    const body = JSON.parse(String(init?.body)) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    const prompt = body.messages[1]!.content;
+    expect(prompt).toContain("No financial goal or target corpus is linked.");
+    expect(prompt).toContain(
+      "Illustrative 96-month assumption only (not an actual user goal duration)",
+    );
+    expect(prompt).not.toContain("Home Down Payment");
+    expect(prompt).not.toContain("shortfall");
+    expect(prompt).not.toContain("surplus");
+  });
+
+  it("releases the reservation on Groq failure/empty response and consumes only 1 slot across 503 retries", async () => {
+    const { supabase, rpcCalls, getCounts } = createMockSupabase();
+    const limiter = createInMemoryRateLimiter();
+
+    // Empty response releases slot
+    const emptyFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(makeChatCompletionResponse(""));
+    const emptyResult = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: INV_A_ID,
+        decision: "pause",
+        annualReturnRate: 0.1,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: emptyFetch,
+        supabaseClient: supabase,
+        fallbackRateLimiter: limiter,
+      },
+    );
+    expect(emptyResult).toEqual({
+      text: null,
+      error: "AI assistant returned an empty response. Please try again.",
+    });
+    expect(getCounts()).toEqual({ succeededCount: 0, pendingCount: 0 });
+    expect(rpcCalls.at(-1)).toMatchObject({
+      fn: "finalize_ai_consultation",
+      args: { p_succeeded: false },
+    });
+
+    // 503 followed by 200 uses only one claim and one finalize(true)
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const retryFetch = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response("busy", { status: 503 }))
+        .mockResolvedValueOnce(makeChatCompletionResponse("Recovered after retry."));
+      const retryResult = await executeAskGroq(
+        {
+          mode: "personal",
+          investmentId: INV_A_ID,
+          decision: "pause",
+          annualReturnRate: 0.1,
+        },
+        {
+          apiKey: "test-key",
+          fetchImpl: retryFetch,
+          sleepImpl: async () => {},
+          supabaseClient: supabase,
+          fallbackRateLimiter: limiter,
+        },
+      );
+      expect(retryResult).toEqual({
+        text: "Recovered after retry.",
+        error: null,
+        remainingConsultations: 1,
+        retryAfterAt: null,
+      });
+      expect(getCounts()).toEqual({ succeededCount: 1, pendingCount: 0 });
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+
+  it("prevents concurrent requests from exceeding the remaining quota", async () => {
+    const { supabase, getCounts } = createMockSupabase({ initialSucceededCount: 1 });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => makeChatCompletionResponse("Concurrent success."));
+    const limiter = createInMemoryRateLimiter();
+
+    const [first, second] = await Promise.all([
+      executeAskGroq(
+        {
+          mode: "personal",
+          investmentId: INV_A_ID,
+          decision: "continue",
+          annualReturnRate: 0.1,
+        },
+        {
+          apiKey: "test-key",
+          fetchImpl: fetchMock,
+          supabaseClient: supabase,
+          fallbackRateLimiter: limiter,
+        },
+      ),
+      executeAskGroq(
+        {
+          mode: "personal",
+          investmentId: INV_B_ID,
+          decision: "pause",
+          annualReturnRate: 0.1,
+        },
+        {
+          apiKey: "test-key",
+          fetchImpl: fetchMock,
+          supabaseClient: supabase,
+          fallbackRateLimiter: limiter,
+        },
+      ),
+    ]);
+
+    const outcomes = [first, second];
+    expect(outcomes.filter((r) => r.error === null)).toHaveLength(1);
+    expect(outcomes.filter((r) => r.remainingConsultations === 0)).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getCounts()).toEqual({ succeededCount: 2, pendingCount: 0 });
+  });
+
+  it("fails closed when claim_ai_consultation_slot fails or finalize_ai_consultation rejects an expired slot", async () => {
+    const claimFail = createMockSupabase({ claimError: true });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(makeChatCompletionResponse("Should not be returned."));
+
+    const claimErrorResult = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: INV_A_ID,
+        decision: "continue",
+        annualReturnRate: 0.1,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        supabaseClient: claimFail.supabase,
+        fallbackRateLimiter: createInMemoryRateLimiter(),
+      },
+    );
+    expect(claimErrorResult).toEqual({
+      text: null,
+      error: "AI assistant is temporarily unavailable.",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const expiredFinalize = createMockSupabase({ finalizeSuccessResult: false });
+    const expiredResult = await executeAskGroq(
+      {
+        mode: "personal",
+        investmentId: INV_A_ID,
+        decision: "continue",
+        annualReturnRate: 0.1,
+      },
+      {
+        apiKey: "test-key",
+        fetchImpl: fetchMock,
+        supabaseClient: expiredFinalize.supabase,
+        fallbackRateLimiter: createInMemoryRateLimiter(),
+      },
+    );
+    expect(expiredResult).toEqual({
+      text: null,
+      error: "AI request could not be verified in time. Please try again.",
+    });
+  });
+
+  it("handles a { error } response from releaseConsultationSlot best-effort without throwing or succeeding", async () => {
+    const base = createMockSupabase();
+    const originalRpc = base.supabase.rpc;
+    const rpcSpy = vi.fn(async (fn: string, args?: Record<string, unknown>) => {
+      if (fn === "finalize_ai_consultation" && args?.["p_succeeded"] === false) {
+        return { data: null, error: { message: "Release RPC error" } };
+      }
+      return originalRpc(fn, args);
+    });
+    base.supabase.rpc = rpcSpy as unknown as SupabaseClient["rpc"];
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("Upstream error", { status: 500 }));
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const result = await executeAskGroq(
+        {
+          mode: "personal",
+          investmentId: INV_A_ID,
+          decision: "pause",
+          annualReturnRate: 0.1,
+        },
+        {
+          apiKey: "test-key",
+          fetchImpl: fetchMock,
+          supabaseClient: base.supabase,
+          fallbackRateLimiter: createInMemoryRateLimiter(),
+        },
+      );
+
+      expect(result).toEqual({
+        text: null,
+        error: "AI assistant is temporarily unavailable.",
+      });
+      expect(rpcSpy).toHaveBeenCalledWith("finalize_ai_consultation", {
+        p_consultation_id: "00000000-0000-4000-8000-000000000001",
+        p_succeeded: false,
+      });
+      expect(consoleSpy).toHaveBeenCalledWith(
+        "Failed to release AI consultation reservation; 60s expiry will reclaim it.",
+      );
+    } finally {
+      consoleSpy.mockRestore();
+    }
   });
 });

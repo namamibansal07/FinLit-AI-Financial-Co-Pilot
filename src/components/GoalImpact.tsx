@@ -95,6 +95,12 @@ export type AiExplanationState = {
   customQuestion: string;
 };
 
+export type PersonalAiQuotaDisplay = {
+  remaining: number | null;
+  retryAfterAt: string | null;
+  isBlocked?: boolean | undefined;
+};
+
 export function GoalImpact({
   fund,
   goalContext = null,
@@ -106,6 +112,7 @@ export function GoalImpact({
   trajectory,
   aiState,
   aiDisabledReason,
+  personalQuota = null,
   onCustomQuestionChange,
   onExplain,
   onSelectRate,
@@ -122,6 +129,7 @@ export function GoalImpact({
   trajectory: readonly TrajectoryPoint[];
   aiState: AiExplanationState;
   aiDisabledReason?: string | null | undefined;
+  personalQuota?: PersonalAiQuotaDisplay | null | undefined;
   onCustomQuestionChange: (question: string) => void;
   onExplain: () => void;
   onSelectRate: (rate: number) => void;
@@ -527,6 +535,16 @@ export function GoalImpact({
             <p className="mt-1 text-xs text-zinc-400">
               Explains your calculated SIP impact in plain language using only the figures above.
             </p>
+            {item.source === "personal" &&
+              personalQuota &&
+              personalQuota.remaining !== null &&
+              personalQuota.remaining > 0 && (
+                <p className="mt-1 text-xs text-violet-300">
+                  {personalQuota.remaining === 2
+                    ? "2 AI consultations available"
+                    : "1 AI consultation remaining"}
+                </p>
+              )}
           </div>
           <button
             type="button"
@@ -612,13 +630,15 @@ export function GoalImpact({
                 numbers above remain accurate.
               </span>
             </div>
-            <button
-              type="button"
-              onClick={onExplain}
-              className="pill-glass inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-white"
-            >
-              <RotateCcw size={13} /> Retry
-            </button>
+            {!personalQuota?.isBlocked && (
+              <button
+                type="button"
+                onClick={onExplain}
+                className="pill-glass inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-white"
+              >
+                <RotateCcw size={13} /> Retry
+              </button>
+            )}
           </div>
         )}
       </section>

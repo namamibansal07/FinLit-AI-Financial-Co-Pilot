@@ -259,19 +259,37 @@ export const DARK_AREA_TOOLTIP_CURSOR = {
 
 export const MAX_CUSTOM_AI_QUESTION_LENGTH = 120;
 const MAX_AI_PROMPT_LENGTH = 500;
+const MAX_PERSONAL_AI_PROMPT_LENGTH = 900;
 const DEFAULT_AI_INSTRUCTION =
   "Explain what this SIP choice means for the goal in 2-3 simple sentences using only these figures.";
+const DEFAULT_UNLINKED_AI_INSTRUCTION =
+  "Explain what this SIP choice means in 2-3 simple sentences using only these figures without inventing a goal or target.";
 const CUSTOM_QUESTION_PREFIX = 'Answer "';
 const CUSTOM_QUESTION_SUFFIX = '" in 2-3 simple sentences using only these figures.';
 
-function normalizeCustomQuestion(customQuestion: string | undefined): string {
-  if (!customQuestion) return "";
-  return customQuestion
+function sanitizePromptText(value: string | undefined, maxLength: number): string {
+  if (!value) return "";
+  return value
     .replace(/[\r\n"“”]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, MAX_CUSTOM_AI_QUESTION_LENGTH)
+    .slice(0, maxLength)
     .trim();
+}
+
+function normalizeCustomQuestion(customQuestion: string | undefined): string {
+  return sanitizePromptText(customQuestion, MAX_CUSTOM_AI_QUESTION_LENGTH);
+}
+
+function formatPromptDuration(durationMonths: number): string {
+  if (durationMonths < 12) {
+    return `${durationMonths} month${durationMonths === 1 ? "" : "s"}`;
+  }
+  const years = durationMonths / 12;
+  if (Number.isInteger(years)) {
+    return `${years}yr (${durationMonths}mo)`;
+  }
+  return `${durationMonths}mo`;
 }
 
 /**
@@ -333,4 +351,97 @@ export function buildGoalExplanationPrompt(params: {
   return combined.length <= MAX_AI_PROMPT_LENGTH
     ? combined
     : combined.slice(0, MAX_AI_PROMPT_LENGTH);
+}
+
+/**
+ * Builds a compact, PII-free prompt for an authenticated user's personal investment
+ * (linked to a combined/single goal or unlinked with an illustrative 96-month horizon).
+ */
+export function buildPersonalGoalExplanationPrompt(params: {
+  fundName: string;
+  category: string;
+  currentValue: number;
+  investedAmount: number;
+  monthlySip: number;
+  selectedDecision: SipScenarioId;
+  durationMonths: number;
+  result: SipScenarioResult;
+  linkedGoal: {
+    name: string;
+    targetCorpus: number;
+    linkedInvestmentCount: number;
+    combinedCurrentValue: number;
+    combinedMonthlySip: number;
+    siblingMonthlySip: number;
+  } | null;
+  customQuestion?: string | undefined;
+}): string {
+  const {
+    fundName,
+    category,
+    currentValue,
+    investedAmount,
+    monthlySip,
+    selectedDecision,
+    durationMonths,
+    result,
+    linkedGoal,
+    customQuestion,
+  } = params;
+
+  const safeFundName = sanitizePromptText(fundName, 80) || "Personal SIP";
+  const safeCategory = sanitizePromptText(category, 40) || "Personal Investment";
+  const ratePct = Math.round(result.annualReturnRate * 100);
+  const diffText =
+    result.differenceVsContinue === 0
+      ? "Baseline"
+      : `-${inr(Math.abs(result.differenceVsContinue))}`;
+
+  let base: string;
+  if (linkedGoal) {
+    const safeGoalName = sanitizePromptText(linkedGoal.name, 70) || "Financial Goal";
+    const horizon = formatPromptDuration(durationMonths);
+    const goalText =
+      result.goalStatus === "surplus"
+        ? `+${inr(result.goalSurplus)} surplus`
+        : result.goalStatus === "shortfall"
+          ? `-${inr(result.goalShortfall)} shortfall`
+          : "On target";
+
+    const investmentSummary =
+      linkedGoal.linkedInvestmentCount > 1
+        ? `Selected: ${safeFundName} (${safeCategory}, Value ${inr(currentValue)}, Invested ${inr(investedAmount)}, SIP ${inr(monthlySip)}/mo). Combined goal (${linkedGoal.linkedInvestmentCount} SIPs): Value ${inr(linkedGoal.combinedCurrentValue)}, continuing siblings ${inr(linkedGoal.siblingMonthlySip)}/mo (total ${inr(linkedGoal.combinedMonthlySip)}/mo).`
+        : `Investment: ${safeFundName} (${safeCategory}, Value ${inr(currentValue)}, Invested ${inr(investedAmount)}, SIP ${inr(monthlySip)}/mo).`;
+
+    base = [
+      `Goal: ${safeGoalName} (Target ${inr(linkedGoal.targetCorpus)}, ${horizon}).`,
+      investmentSummary,
+      `Choice: ${SCENARIO_META[selectedDecision].shortTitle}. Illustrative @${ratePct}%: Corpus ${inr(result.projectedCorpus)}, Contrib ${inr(result.totalContributions)}, Diff vs Continue ${diffText}, Goal ${goalText}.`,
+    ].join(" ");
+  } else {
+    base = [
+      `Investment: ${safeFundName} (${safeCategory}, Value ${inr(currentValue)}, Invested ${inr(investedAmount)}, SIP ${inr(monthlySip)}/mo). No financial goal or target corpus is linked.`,
+      `Choice: ${SCENARIO_META[selectedDecision].shortTitle}. Illustrative ${durationMonths}-month assumption only (not an actual user goal duration) @${ratePct}%: Corpus ${inr(result.projectedCorpus)}, Contrib ${inr(result.totalContributions)}, Diff vs Continue ${diffText}.`,
+    ].join(" ");
+  }
+
+  const cleanedQuestion = normalizeCustomQuestion(customQuestion);
+  if (cleanedQuestion) {
+    const wrapperLength =
+      base.length + 1 + CUSTOM_QUESTION_PREFIX.length + CUSTOM_QUESTION_SUFFIX.length;
+    const availableQuestionLength = Math.max(0, MAX_PERSONAL_AI_PROMPT_LENGTH - wrapperLength);
+    const boundedQuestion = cleanedQuestion
+      .slice(0, Math.min(MAX_CUSTOM_AI_QUESTION_LENGTH, availableQuestionLength))
+      .trim();
+
+    if (boundedQuestion) {
+      return `${base} ${CUSTOM_QUESTION_PREFIX}${boundedQuestion}${CUSTOM_QUESTION_SUFFIX}`;
+    }
+  }
+
+  const defaultInstruction = linkedGoal ? DEFAULT_AI_INSTRUCTION : DEFAULT_UNLINKED_AI_INSTRUCTION;
+  const combined = `${base} ${defaultInstruction}`;
+  return combined.length <= MAX_PERSONAL_AI_PROMPT_LENGTH
+    ? combined
+    : combined.slice(0, MAX_PERSONAL_AI_PROMPT_LENGTH);
 }

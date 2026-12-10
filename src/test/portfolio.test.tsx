@@ -283,7 +283,7 @@ describe("FinLit Phase 2 Stage 1 personal portfolio & onboarding", () => {
     ).toBeInTheDocument();
   });
 
-  it("creates an investment, transitions to personal dashboard, computes personal SIP projections, and disables AI Co-Pilot in Stage 1", async () => {
+  it("creates an investment, transitions to personal dashboard, computes personal SIP projections, and enables Personal AI Co-Pilot", async () => {
     mockSignedInBrowserUser(VERIFIED_USER);
     const goal = makeGoal({
       id: GOAL_HOUSE_UUID,
@@ -367,12 +367,32 @@ describe("FinLit Phase 2 Stage 1 personal portfolio & onboarding", () => {
 
     const explainButton = screen.getByRole("button", { name: /Explain this decision/i });
     const askButton = screen.getByRole("button", { name: /Ask Co-Pilot/i });
-    expect(explainButton).toBeDisabled();
-    expect(askButton).toBeDisabled();
+    expect(explainButton).toBeEnabled();
+    expect(askButton).toBeEnabled();
+    expect(screen.queryByText(/personal AI consultation/i)).not.toBeInTheDocument();
+
+    askGroqMock.mockResolvedValueOnce({
+      text: "Reducing next month lowers your Home Corpus projection slightly.",
+      error: null,
+      remainingConsultations: 1,
+      retryAfterAt: null,
+    });
+    fireEvent.click(explainButton);
+
+    await waitFor(() =>
+      expect(askGroqMock).toHaveBeenCalledWith({
+        data: {
+          mode: "personal",
+          investmentId: INV_1_UUID,
+          decision: "reduce",
+          annualReturnRate: 0.1,
+        },
+      }),
+    );
     expect(
-      screen.getByText(/AI Co-Pilot explanations are currently scoped to verified sample funds/i),
+      await screen.findByText(/Reducing next month lowers your Home Corpus projection slightly\./i),
     ).toBeInTheDocument();
-    expect(askGroqMock).not.toHaveBeenCalled();
+    expect(screen.getByText("1 AI consultation remaining")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Confirm Decision/i }));
     expect(
@@ -1179,5 +1199,221 @@ describe("FinLit Phase 2 Stage 1 personal portfolio & onboarding", () => {
     expect(screen.queryByText(/Combined goal value/i)).not.toBeInTheDocument();
     expect(screen.getByText(/Default 8-year horizon/i)).toBeInTheDocument();
     expect(screen.getAllByText(/No target set/i).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("handles 2nd-success remaining=0 with null retryAfterAt, quota block/unblock timer, unrelated error preservation, and duplicate/stale protection", async () => {
+    mockSignedInBrowserUser(VERIFIED_USER);
+    const goal = makeGoal({
+      id: GOAL_HOUSE_UUID,
+      name: "Home Corpus",
+      targetCorpus: 900_000,
+      durationMonths: 60,
+    });
+    const inv = makeInvestment({
+      id: INV_1_UUID,
+      goalId: goal.id,
+      fundName: "Personal Flexi Growth",
+      currentValue: 200_000,
+      investedAmount: 160_000,
+      monthlySip: 8_000,
+    });
+
+    render(
+      <FinLitApp
+        initialUser={VERIFIED_USER}
+        initialPortfolio={{ goals: [goal], investments: [inv] }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Pause SIP for Personal Flexi Growth/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Pause my SIP anyway/i }));
+
+    // 1st consultation succeeds -> 1 remaining
+    askGroqMock.mockResolvedValueOnce({
+      text: "First personal explanation.",
+      error: null,
+      remainingConsultations: 1,
+      retryAfterAt: null,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Explain this decision/i }));
+    expect(await screen.findByText("First personal explanation.")).toBeInTheDocument();
+    expect(screen.getByText("1 AI consultation remaining")).toBeInTheDocument();
+
+    // Unrelated error preserves remaining=1 and keeps Retry visible
+    fireEvent.change(screen.getByLabelText(/Ask AI Co-Pilot a question/i), {
+      target: { value: "Why?" },
+    });
+    askGroqMock.mockResolvedValueOnce({
+      text: null,
+      error: "AI assistant is temporarily unavailable.",
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Ask Co-Pilot/i }));
+    expect(
+      await screen.findByText(/AI assistant is temporarily unavailable\./i),
+    ).toBeInTheDocument();
+    expect(screen.getByText("1 AI consultation remaining")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Retry/i })).toBeInTheDocument();
+
+    // 2nd consultation succeeds -> remaining=0 with retryAfterAt=null, controls stay enabled
+    askGroqMock.mockResolvedValueOnce({
+      text: "Second personal explanation.",
+      error: null,
+      remainingConsultations: 0,
+      retryAfterAt: null,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Retry/i }));
+    expect(await screen.findByText("Second personal explanation.")).toBeInTheDocument();
+    expect(screen.queryByText(/AI consultation/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Explain this decision/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Ask Co-Pilot/i })).toBeEnabled();
+
+    // Switch rate so lastSuccessKeyRef differs; 3rd request blocked with missing retryAfterAt does NOT lock controls
+    fireEvent.click(screen.getByRole("button", { name: /12% return/i }));
+    askGroqMock.mockResolvedValueOnce({
+      text: null,
+      error: "You have used all 2 personal AI consultations for the rolling 24-hour window.",
+      remainingConsultations: 0,
+      retryAfterAt: null,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Explain this decision/i }));
+    expect(
+      await screen.findByText(/You have used all 2 personal AI consultations/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Explain this decision/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Retry/i })).toBeInTheDocument();
+
+    // Blocked with valid future retryAfterAt -> disables controls, hides Retry, then auto-unblocks after deadline
+    const futureRetryIso = new Date(Date.now() + 1_200).toISOString();
+    askGroqMock.mockResolvedValueOnce({
+      text: null,
+      error: "You have used all 2 personal AI consultations for the rolling 24-hour window.",
+      remainingConsultations: 0,
+      retryAfterAt: futureRetryIso,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Retry/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Explain this decision/i })).toBeDisabled(),
+    );
+    expect(screen.getByRole("button", { name: /Ask Co-Pilot/i })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Retry/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/Try again after/i)).toBeInTheDocument();
+
+    await waitFor(
+      () => expect(screen.getByRole("button", { name: /Explain this decision/i })).toBeEnabled(),
+      { timeout: 3_500 },
+    );
+    expect(screen.queryByText(/Try again after/i)).not.toBeInTheDocument();
+  }, 15_000);
+
+  it("prevents duplicate in-flight personal AI calls and resets quota + ignores stale responses on sign-out", async () => {
+    mockSignedInBrowserUser(VERIFIED_USER);
+    let authListener: ((event: string) => void) | null = null;
+    supabaseOnAuthStateChangeMock.mockImplementation((cb) => {
+      authListener = (event: string) => cb(event, null);
+      return {
+        data: { subscription: { unsubscribe: vi.fn() } },
+      };
+    });
+    const goal = makeGoal({
+      id: GOAL_HOUSE_UUID,
+      name: "Home Corpus",
+      targetCorpus: 900_000,
+      durationMonths: 60,
+    });
+    const inv = makeInvestment({
+      id: INV_1_UUID,
+      goalId: goal.id,
+      fundName: "Personal Flexi Growth",
+      currentValue: 200_000,
+      investedAmount: 160_000,
+      monthlySip: 8_000,
+    });
+
+    let resolvePending!: (value: {
+      text: string | null;
+      error: string | null;
+      remainingConsultations?: number | null;
+      retryAfterAt?: string | null;
+    }) => void;
+    askGroqMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+
+    render(
+      <FinLitApp
+        initialUser={VERIFIED_USER}
+        initialPortfolio={{ goals: [goal], investments: [inv] }}
+      />,
+    );
+    await waitFor(() => expect(supabaseOnAuthStateChangeMock).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: /Pause SIP for Personal Flexi Growth/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Pause my SIP anyway/i }));
+
+    const explainButton = screen.getByRole("button", { name: /Explain this decision/i });
+    fireEvent.click(explainButton);
+    fireEvent.click(explainButton);
+    expect(askGroqMock).toHaveBeenCalledTimes(1);
+
+    // Sign out while request is in flight -> resets to guest dashboard & ignores stale resolution
+    act(() => {
+      authListener?.("SIGNED_OUT");
+    });
+
+    expect(await screen.findByText(/Guest demo/i)).toBeInTheDocument();
+
+    resolvePending({
+      text: "Stale personal response",
+      error: null,
+      remainingConsultations: 0,
+      retryAfterAt: null,
+    });
+
+    expect(screen.getByRole("heading", { name: "My Investments" })).toBeInTheDocument();
+    expect(screen.queryByText("Stale personal response")).not.toBeInTheDocument();
+    expect(screen.queryByText(/AI consultation/i)).not.toBeInTheDocument();
+  });
+
+  it("displays '2 AI consultations available' when personalQuota.remaining === 2", async () => {
+    mockSignedInBrowserUser(VERIFIED_USER);
+    const goal = makeGoal({
+      id: GOAL_HOUSE_UUID,
+      name: "Home Corpus",
+      targetCorpus: 900_000,
+      durationMonths: 60,
+    });
+    const inv = makeInvestment({
+      id: INV_1_UUID,
+      goalId: goal.id,
+      fundName: "Personal Flexi Growth",
+      currentValue: 200_000,
+      investedAmount: 160_000,
+      monthlySip: 8_000,
+    });
+
+    render(
+      <FinLitApp
+        initialUser={VERIFIED_USER}
+        initialPortfolio={{ goals: [goal], investments: [inv] }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Pause SIP for Personal Flexi Growth/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Pause my SIP anyway/i }));
+
+    askGroqMock.mockResolvedValueOnce({
+      text: "Quota still at 2.",
+      error: null,
+      remainingConsultations: 2,
+      retryAfterAt: null,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Explain this decision/i }));
+
+    expect(await screen.findByText("Quota still at 2.")).toBeInTheDocument();
+    expect(screen.getByText("2 AI consultations available")).toBeInTheDocument();
   });
 });

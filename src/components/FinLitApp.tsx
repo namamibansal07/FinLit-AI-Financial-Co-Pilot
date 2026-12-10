@@ -102,6 +102,32 @@ function mapSupabaseSessionUser(rawUser: {
 
 const SAMPLE_PORTFOLIO_ITEMS = sampleFundsToPortfolioItems();
 
+type PersonalAiQuotaState = {
+  remaining: number | null;
+  retryAfterAt: string | null;
+  blockedUntilMs: number | null;
+};
+
+const INITIAL_PERSONAL_QUOTA: PersonalAiQuotaState = {
+  remaining: null,
+  retryAfterAt: null,
+  blockedUntilMs: null,
+};
+
+function formatRetryAfterTime(retryAfterAt: string | null): string | null {
+  if (!retryAfterAt) return null;
+  const parsedMs = Date.parse(retryAfterAt);
+  if (!Number.isFinite(parsedMs)) return null;
+  try {
+    return new Date(parsedMs).toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  } catch {
+    return null;
+  }
+}
+
 export function FinLitApp({
   initialUser = null,
   initialPortfolio = null,
@@ -120,6 +146,8 @@ export function FinLitApp({
   const [selectedRate, setSelectedRate] = useState<SupportedReturnRate>(DEFAULT_RETURN_RATES[1]);
   const [stepAmt, setStepAmt] = useState(SAMPLE_PORTFOLIO_ITEMS[0]!.monthlySip);
   const [aiState, setAiState] = useState<AiExplanationState>(INITIAL_AI_STATE);
+  const [personalAiQuota, setPersonalAiQuota] =
+    useState<PersonalAiQuotaState>(INITIAL_PERSONAL_QUOTA);
   const [user, setUser] = useState<AuthenticatedUser | null>(initialUser);
   const [portfolio, setPortfolio] = useState<UserPortfolio | null>(initialPortfolio);
   const [portfolioLoading, setPortfolioLoading] = useState<boolean>(
@@ -252,6 +280,7 @@ export function FinLitApp({
       setSelectedRate(DEFAULT_RETURN_RATES[1]);
       setStepAmt(SAMPLE_PORTFOLIO_ITEMS[0]!.monthlySip);
       resetAiResult();
+      setPersonalAiQuota(INITIAL_PERSONAL_QUOTA);
       setGoalModalOpen(false);
       setInvestmentModalOpen(false);
       setSignOutConfirmOpen(false);
@@ -673,14 +702,53 @@ export function FinLitApp({
     resetAiResult();
   };
 
+  useEffect(() => {
+    const blockedUntilMs = personalAiQuota.blockedUntilMs;
+    if (blockedUntilMs === null) return;
+
+    const remainingMs = blockedUntilMs - Date.now();
+    if (remainingMs <= 0) {
+      setPersonalAiQuota((prev) =>
+        prev.blockedUntilMs !== null && Date.now() >= prev.blockedUntilMs
+          ? { ...prev, retryAfterAt: null, blockedUntilMs: null }
+          : prev,
+      );
+      return;
+    }
+
+    const delayMs = Math.min(remainingMs, 2_147_483_647);
+    const timeoutId = window.setTimeout(() => {
+      setPersonalAiQuota((prev) => {
+        if (prev.blockedUntilMs === null || Date.now() < prev.blockedUntilMs) {
+          return prev;
+        }
+        return { ...prev, retryAfterAt: null, blockedUntilMs: null };
+      });
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(timeoutId);
+    };
+  }, [personalAiQuota.blockedUntilMs]);
+
   const handleExplainDecision = async () => {
     if (inFlightAiTokenRef.current !== null) return;
-    if (effectiveItem.source !== "sample" || effectiveItem.sampleFundCode === null) {
+    const isPersonal = effectiveItem.source === "personal";
+    if (!isPersonal && effectiveItem.sampleFundCode === null) {
+      return;
+    }
+    if (
+      isPersonal &&
+      personalAiQuota.blockedUntilMs !== null &&
+      Date.now() < personalAiQuota.blockedUntilMs
+    ) {
       return;
     }
 
     const trimmedQuestion = aiState.customQuestion.trim();
-    const requestKey = `${effectiveItem.sampleFundCode}|${activeDecision}|${selectedRate}|${trimmedQuestion}`;
+    const requestKey = isPersonal
+      ? `personal|${effectiveItem.id}|${activeDecision}|${selectedRate}|${trimmedQuestion}`
+      : `sample|${effectiveItem.sampleFundCode}|${activeDecision}|${selectedRate}|${trimmedQuestion}`;
     if (aiState.status === "success" && lastSuccessKeyRef.current === requestKey) {
       return;
     }
@@ -691,16 +759,35 @@ export function FinLitApp({
 
     try {
       const response = await askGroq({
-        data: {
-          fundCode: effectiveItem.sampleFundCode,
-          decision: activeDecision,
-          annualReturnRate: selectedRate,
-          ...(trimmedQuestion ? { customQuestion: trimmedQuestion } : {}),
-        },
+        data: isPersonal
+          ? {
+              mode: "personal",
+              investmentId: effectiveItem.id,
+              decision: activeDecision,
+              annualReturnRate: selectedRate,
+              ...(trimmedQuestion ? { customQuestion: trimmedQuestion } : {}),
+            }
+          : {
+              fundCode: effectiveItem.sampleFundCode!,
+              decision: activeDecision,
+              annualReturnRate: selectedRate,
+              ...(trimmedQuestion ? { customQuestion: trimmedQuestion } : {}),
+            },
       });
       if (latestAiTokenRef.current !== requestToken) return;
 
       if (response.error || !response.text) {
+        if (isPersonal && response.remainingConsultations === 0) {
+          const retryAfterAt =
+            typeof response.retryAfterAt === "string" ? response.retryAfterAt : null;
+          const parsedMs = retryAfterAt ? Date.parse(retryAfterAt) : NaN;
+          const validFutureBlock = Number.isFinite(parsedMs) && parsedMs > Date.now();
+          setPersonalAiQuota({
+            remaining: 0,
+            retryAfterAt: validFutureBlock ? retryAfterAt : null,
+            blockedUntilMs: validFutureBlock ? parsedMs : null,
+          });
+        }
         setAiState((prev) => ({
           ...prev,
           status: "error",
@@ -708,6 +795,14 @@ export function FinLitApp({
           error: response.error ?? "AI assistant is temporarily unavailable.",
         }));
         return;
+      }
+
+      if (isPersonal && typeof response.remainingConsultations === "number") {
+        setPersonalAiQuota({
+          remaining: response.remainingConsultations,
+          retryAfterAt: null,
+          blockedUntilMs: null,
+        });
       }
 
       lastSuccessKeyRef.current = requestKey;
@@ -732,6 +827,19 @@ export function FinLitApp({
       }
     }
   };
+
+  const isPersonalQuotaBlocked =
+    effectiveItem.source === "personal" &&
+    personalAiQuota.blockedUntilMs !== null &&
+    Date.now() < personalAiQuota.blockedUntilMs;
+  const formattedRetryTime = isPersonalQuotaBlocked
+    ? formatRetryAfterTime(personalAiQuota.retryAfterAt)
+    : null;
+  const personalAiDisabledReason = isPersonalQuotaBlocked
+    ? formattedRetryTime
+      ? `You have used all 2 personal AI consultations for this 24-hour window. Try again after ${formattedRetryTime}.`
+      : "You have used all 2 personal AI consultations for this 24-hour window. Please try again later."
+    : null;
 
   const activeStepIndex = STEPS.findIndex((step) => step.id === view);
 
@@ -1084,9 +1192,14 @@ export function FinLitApp({
                 allRateResults={allRateResults}
                 trajectory={trajectory}
                 aiState={aiState}
-                aiDisabledReason={
+                aiDisabledReason={personalAiDisabledReason}
+                personalQuota={
                   effectiveItem.source === "personal"
-                    ? "AI Co-Pilot explanations are currently scoped to verified sample funds in Stage 1. Your personal SIP projections and charts above use your own saved numbers."
+                    ? {
+                        remaining: personalAiQuota.remaining,
+                        retryAfterAt: personalAiQuota.retryAfterAt,
+                        isBlocked: isPersonalQuotaBlocked,
+                      }
                     : null
                 }
                 onCustomQuestionChange={(customQuestion) =>

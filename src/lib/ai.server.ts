@@ -1,12 +1,25 @@
 import { isIP } from "node:net";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { FUNDS, num } from "@/lib/funds";
+import { getAuthenticatedPortfolioSession } from "@/lib/portfolio.server";
+import {
+  DEFAULT_UNLINKED_HORIZON_MONTHS,
+  type InvestmentRecord,
+  type UserPortfolio,
+  userPortfolioToItems,
+} from "@/lib/portfolio.types";
 import {
   ILLUSTRATIVE_DURATION_MONTHS,
   MAX_CUSTOM_AI_QUESTION_LENGTH,
   buildGoalExplanationPrompt,
+  buildPersonalGoalExplanationPrompt,
 } from "@/lib/sip-charts";
-import { DEFAULT_RETURN_RATES, simulateSipScenario } from "@/lib/sip-engine";
+import {
+  DEFAULT_RETURN_RATES,
+  simulateCombinedGoalScenario,
+  simulateSipScenario,
+} from "@/lib/sip-engine";
 
 const GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions";
 const GROQ_MODEL = "openai/gpt-oss-120b";
@@ -24,8 +37,12 @@ const DEFAULT_VERCEL_FIREWALL_RULE_ID = "ask-groq";
 const VERCEL_FIREWALL_TIMEOUT_MS = 1_500;
 const RATE_LIMIT_ERROR_MESSAGE = "Too many AI requests. Please wait a moment and try again.";
 const AI_UNAVAILABLE_ERROR_MESSAGE = "AI assistant is temporarily unavailable.";
+const PERSONAL_QUOTA_EXCEEDED_MESSAGE =
+  "You have used all 2 personal AI consultations for the rolling 24-hour window. Please try again later.";
+const PERSONAL_FINALIZE_FAILED_MESSAGE =
+  "AI request could not be verified in time. Please try again.";
 
-export const MAX_QUESTION_LENGTH = 500;
+export const MAX_QUESTION_LENGTH = 900;
 type SupportedReturnRate = (typeof DEFAULT_RETURN_RATES)[number];
 
 const promptStringSchema = z
@@ -46,8 +63,30 @@ export const FINLIT_SYSTEM_POLICY = [
   "Keep explanations concise, plain-language, and limited to 2-3 short sentences.",
 ].join(" ");
 
-export const askGroqInputSchema = z
+const decisionSchema = z.enum(["continue", "reduce", "skip", "pause"]);
+
+const annualReturnRateSchema = z
+  .number({
+    invalid_type_error: "Invalid return assumption.",
+    required_error: "Invalid return assumption.",
+  })
+  .refine(
+    (rate): rate is SupportedReturnRate =>
+      (DEFAULT_RETURN_RATES as readonly number[]).includes(rate),
+    "Unsupported return assumption.",
+  );
+
+const customQuestionSchema = z
+  .string({ invalid_type_error: "Invalid custom question." })
+  .max(
+    MAX_CUSTOM_AI_QUESTION_LENGTH,
+    `Question must be ${MAX_CUSTOM_AI_QUESTION_LENGTH} characters or fewer.`,
+  )
+  .optional();
+
+export const sampleAskGroqInputSchema = z
   .object({
+    mode: z.literal("sample").optional(),
     fundCode: z
       .number({
         invalid_type_error: "Invalid fund selection.",
@@ -55,31 +94,40 @@ export const askGroqInputSchema = z
       })
       .int("Invalid fund selection.")
       .refine((code) => FUNDS.some((fund) => fund.code === code), "Unknown SIP fund selected."),
-    decision: z.enum(["continue", "reduce", "skip", "pause"]),
-    annualReturnRate: z
-      .number({
-        invalid_type_error: "Invalid return assumption.",
-        required_error: "Invalid return assumption.",
-      })
-      .refine(
-        (rate): rate is SupportedReturnRate =>
-          (DEFAULT_RETURN_RATES as readonly number[]).includes(rate),
-        "Unsupported return assumption.",
-      ),
-    customQuestion: z
-      .string({ invalid_type_error: "Invalid custom question." })
-      .max(
-        MAX_CUSTOM_AI_QUESTION_LENGTH,
-        `Question must be ${MAX_CUSTOM_AI_QUESTION_LENGTH} characters or fewer.`,
-      )
-      .optional(),
+    decision: decisionSchema,
+    annualReturnRate: annualReturnRateSchema,
+    customQuestion: customQuestionSchema,
   })
   .strict();
 
-export type AskGroqInput = z.infer<typeof askGroqInputSchema>;
-export type AskGroqResult = { text: string | null; error: string | null };
+export const personalAskGroqInputSchema = z
+  .object({
+    mode: z.literal("personal"),
+    investmentId: z
+      .string({
+        invalid_type_error: "Invalid investment selection.",
+        required_error: "Invalid investment selection.",
+      })
+      .uuid("Invalid investment selection."),
+    decision: decisionSchema,
+    annualReturnRate: annualReturnRateSchema,
+    customQuestion: customQuestionSchema,
+  })
+  .strict();
 
-export function buildVerifiedSipPrompt(input: AskGroqInput): string {
+export const askGroqInputSchema = z.union([sampleAskGroqInputSchema, personalAskGroqInputSchema]);
+
+export type SampleAskGroqInput = z.infer<typeof sampleAskGroqInputSchema>;
+export type PersonalAskGroqInput = z.infer<typeof personalAskGroqInputSchema>;
+export type AskGroqInput = z.infer<typeof askGroqInputSchema>;
+export type AskGroqResult = {
+  text: string | null;
+  error: string | null;
+  remainingConsultations?: number | null | undefined;
+  retryAfterAt?: string | null | undefined;
+};
+
+export function buildVerifiedSipPrompt(input: SampleAskGroqInput): string {
   const fund = FUNDS.find((item) => item.code === input.fundCode);
   if (!fund) {
     throw new RangeError("Unknown SIP fund selected.");
@@ -413,6 +461,7 @@ export type RequestGroqOptions = {
   fallbackRateLimiter?: InMemoryRateLimiter | undefined;
   vercelCheckRateLimit?: VercelCheckRateLimitFn | undefined;
   vercelRateLimitId?: string | undefined;
+  supabaseClient?: SupabaseClient | undefined;
 };
 
 export async function requestGroqCompletion(
@@ -607,6 +656,207 @@ async function enforceAiRateLimit(options?: RequestGroqOptions): Promise<AskGroq
   return null;
 }
 
+type ClaimSlotRpcRow = {
+  allowed?: unknown;
+  consultation_id?: unknown;
+  remaining_slots?: unknown;
+  retry_after_at?: unknown;
+};
+
+export function buildVerifiedPersonalSipPrompt(
+  portfolio: UserPortfolio,
+  investment: InvestmentRecord,
+  input: PersonalAskGroqInput,
+): string {
+  const items = userPortfolioToItems(portfolio);
+  const selectedItem = items.find((item) => item.id === investment.id);
+  const linkedGoal =
+    selectedItem?.goal.isLinked && selectedItem.goal.id
+      ? (portfolio.goals.find((goal) => goal.id === selectedItem.goal.id) ?? null)
+      : null;
+
+  if (linkedGoal) {
+    const linkedInvestments = portfolio.investments.filter(
+      (candidate) => candidate.goalId === linkedGoal.id,
+    );
+    const combined = simulateCombinedGoalScenario(
+      {
+        investments: linkedInvestments.map((candidate) => ({
+          id: candidate.id,
+          currentValue: candidate.currentValue,
+          monthlySip: candidate.monthlySip,
+        })),
+        selectedInvestmentId: investment.id,
+        durationMonths: linkedGoal.durationMonths,
+        targetCorpus: linkedGoal.targetCorpus,
+      },
+      input.decision,
+      input.annualReturnRate,
+    );
+
+    return buildPersonalGoalExplanationPrompt({
+      fundName: investment.fundName,
+      category: investment.category ?? "Personal Investment",
+      currentValue: investment.currentValue,
+      investedAmount: investment.investedAmount,
+      monthlySip: investment.monthlySip,
+      selectedDecision: input.decision,
+      durationMonths: linkedGoal.durationMonths,
+      result: combined.result,
+      linkedGoal: {
+        name: linkedGoal.name,
+        targetCorpus: linkedGoal.targetCorpus,
+        linkedInvestmentCount: linkedInvestments.length,
+        combinedCurrentValue: combined.combinedCurrentValue,
+        combinedMonthlySip: combined.combinedMonthlySip,
+        siblingMonthlySip: combined.siblingMonthlySip,
+      },
+      customQuestion: input.customQuestion,
+    });
+  }
+
+  const standalone = simulateCombinedGoalScenario(
+    {
+      investments: [
+        {
+          id: investment.id,
+          currentValue: investment.currentValue,
+          monthlySip: investment.monthlySip,
+        },
+      ],
+      selectedInvestmentId: investment.id,
+      durationMonths: DEFAULT_UNLINKED_HORIZON_MONTHS,
+      targetCorpus: 0,
+    },
+    input.decision,
+    input.annualReturnRate,
+  );
+
+  return buildPersonalGoalExplanationPrompt({
+    fundName: investment.fundName,
+    category: investment.category ?? "Personal Investment",
+    currentValue: investment.currentValue,
+    investedAmount: investment.investedAmount,
+    monthlySip: investment.monthlySip,
+    selectedDecision: input.decision,
+    durationMonths: DEFAULT_UNLINKED_HORIZON_MONTHS,
+    result: standalone.result,
+    linkedGoal: null,
+    customQuestion: input.customQuestion,
+  });
+}
+
+async function releaseConsultationSlot(
+  supabase: SupabaseClient,
+  consultationId: string,
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc("finalize_ai_consultation", {
+      p_consultation_id: consultationId,
+      p_succeeded: false,
+    });
+    if (error) {
+      console.error("Failed to release AI consultation reservation; 60s expiry will reclaim it.");
+    }
+  } catch {
+    // Best-effort release; expired pending reservations are reclaimed automatically after 60s.
+    console.error("Failed to release AI consultation reservation; 60s expiry will reclaim it.");
+  }
+}
+
+async function executePersonalAskGroq(
+  input: PersonalAskGroqInput,
+  options?: RequestGroqOptions,
+): Promise<AskGroqResult> {
+  const session = await getAuthenticatedPortfolioSession(options?.supabaseClient);
+  if (!session.ok) {
+    if (session.reason === "unauthenticated") {
+      return { text: null, error: "Please sign in to use Personal AI Co-Pilot." };
+    }
+    return { text: null, error: AI_UNAVAILABLE_ERROR_MESSAGE };
+  }
+
+  const investment = session.portfolio.investments.find((item) => item.id === input.investmentId);
+  if (!investment) {
+    return { text: null, error: "Selected investment was not found in your portfolio." };
+  }
+
+  const serverPrompt = buildVerifiedPersonalSipPrompt(session.portfolio, investment, input);
+
+  let claimData: unknown;
+  let claimError: unknown;
+  try {
+    const claimResponse = await session.supabase.rpc("claim_ai_consultation_slot");
+    claimData = claimResponse.data;
+    claimError = claimResponse.error;
+  } catch {
+    return { text: null, error: AI_UNAVAILABLE_ERROR_MESSAGE };
+  }
+
+  const rawClaimRow: ClaimSlotRpcRow | null = Array.isArray(claimData)
+    ? ((claimData[0] as ClaimSlotRpcRow | undefined) ?? null)
+    : ((claimData as ClaimSlotRpcRow | null) ?? null);
+
+  if (claimError || !rawClaimRow || typeof rawClaimRow.allowed !== "boolean") {
+    return { text: null, error: AI_UNAVAILABLE_ERROR_MESSAGE };
+  }
+
+  if (!rawClaimRow.allowed) {
+    const retryAfterAt =
+      typeof rawClaimRow.retry_after_at === "string" ? rawClaimRow.retry_after_at : null;
+    return {
+      text: null,
+      error: PERSONAL_QUOTA_EXCEEDED_MESSAGE,
+      remainingConsultations: 0,
+      retryAfterAt,
+    };
+  }
+
+  const consultationId =
+    typeof rawClaimRow.consultation_id === "string" && rawClaimRow.consultation_id.length > 0
+      ? rawClaimRow.consultation_id
+      : null;
+  if (!consultationId) {
+    return { text: null, error: AI_UNAVAILABLE_ERROR_MESSAGE };
+  }
+
+  let groqResult: AskGroqResult;
+  try {
+    groqResult = await requestGroqCompletion(serverPrompt, options);
+  } catch {
+    await releaseConsultationSlot(session.supabase, consultationId);
+    return { text: null, error: AI_UNAVAILABLE_ERROR_MESSAGE };
+  }
+
+  if (groqResult.error !== null || !groqResult.text) {
+    await releaseConsultationSlot(session.supabase, consultationId);
+    return {
+      text: null,
+      error: groqResult.error ?? AI_UNAVAILABLE_ERROR_MESSAGE,
+    };
+  }
+
+  try {
+    const finalizeResponse = await session.supabase.rpc("finalize_ai_consultation", {
+      p_consultation_id: consultationId,
+      p_succeeded: true,
+    });
+    if (finalizeResponse.error || finalizeResponse.data !== true) {
+      return { text: null, error: PERSONAL_FINALIZE_FAILED_MESSAGE };
+    }
+  } catch {
+    return { text: null, error: PERSONAL_FINALIZE_FAILED_MESSAGE };
+  }
+
+  return {
+    text: groqResult.text,
+    error: null,
+    remainingConsultations:
+      typeof rawClaimRow.remaining_slots === "number" ? rawClaimRow.remaining_slots : null,
+    retryAfterAt: null,
+  };
+}
+
 export async function executeAskGroq(
   rawInput: unknown,
   options?: RequestGroqOptions,
@@ -620,6 +870,10 @@ export async function executeAskGroq(
   const rateLimitBlocked = await enforceAiRateLimit(options);
   if (rateLimitBlocked) {
     return rateLimitBlocked;
+  }
+
+  if (parsed.data.mode === "personal") {
+    return executePersonalAskGroq(parsed.data, options);
   }
 
   const serverPrompt = buildVerifiedSipPrompt(parsed.data);
